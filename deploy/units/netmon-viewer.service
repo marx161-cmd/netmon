@@ -1,0 +1,16 @@
+[Unit]
+Description=netmon viewer kept in the always-on tmux session "netmon" (attach: tmux attach -t netmon)
+Documentation=file:///home/comrade/builds/crossplatform/netmon/DESIGN.md
+
+[Service]
+ExecStart=%h/.local/bin/netmon-session
+ExecStop=/usr/bin/tmux kill-session -t netmon
+# Only the supervisor loop belongs to this unit; the tmux server may also host other sessions.
+KillMode=process
+Restart=always
+RestartSec=5
+Nice=5
+CPUWeight=50
+
+[Install]
+WantedBy=default.target

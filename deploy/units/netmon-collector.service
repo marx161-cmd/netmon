@@ -1,0 +1,18 @@
+[Unit]
+Description=netmon collector (machine metrics for the netmon viewer; Tailscale IP only, ~1 Hz)
+Documentation=file:///home/comrade/builds/crossplatform/netmon/DESIGN.md
+
+[Service]
+EnvironmentFile=%h/.config/netmon/collector.env
+ExecStart=%h/.local/bin/netmon-collector --bind ${NETMON_BIND} $NETMON_ARGS
+# Binding fails until tailscale0 has its IP (boot): just retry.
+Restart=always
+RestartSec=5
+Nice=10
+CPUWeight=20
+IOWeight=20
+MemoryMax=64M
+# No NoNewPrivileges: the Dell's binary carries file cap_perfmon (i915 PMU, RAPL).
+
+[Install]
+WantedBy=default.target

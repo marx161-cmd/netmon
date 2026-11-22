@@ -1,0 +1,15 @@
+#!/bin/bash
+# DESC: keep the tmux session "netmon" alive with the netmon viewer inside (run by netmon-viewer.service)
+# TAGS: netmon monitor tmux
+# ARGS: none
+set -u
+conf="$HOME/.config/netmon/tmux.conf"
+while true; do
+    if ! /usr/bin/tmux has-session -t netmon 2>/dev/null; then
+        /usr/bin/tmux new-session -d -s netmon -x 200 -y 50 -n netmon "$HOME/.local/bin/netmon-loop"
+        [ -r "$conf" ] && /usr/bin/tmux source-file "$conf"
+        /usr/bin/tmux set-option -t netmon status off
+        /usr/bin/tmux set-option -t netmon mouse on
+    fi
+    sleep 10
+done

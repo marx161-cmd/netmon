@@ -1,6 +1,6 @@
-# netmon -- network-wide system monitor (design notes, NOT built)
+# netmon -- network-wide system monitor (design notes + as built)
 
-Started 2026-11-22 ~02:20 with the user. Status: DESIGN. Build once the open points below are settled.
+Started 2026-11-22 ~02:20 with the user. Status: v1 BUILT + LIVE 2026-11-22 ~02:50 (see "As built (v1)" at the end).
 
 ## Why
 btop's fixed box layout scales badly to small screens (user). bottom (ratatui, MIT; `~/.local/bin/btm` 0.14.1 +
@@ -47,3 +47,61 @@ btop (custom btop 1:1.4.8-3.homelab on comrade + Dell; Pixel btop 1.4.8-1 backen
   each its own thin history strip with its value, grouped in one field per machine.
 - PROCESSES NOT MERGED: a BIG process panel for comrade and a SMALL one for the Dell (each in its machine colour);
   "off" processes still poke out inside their own list.
+
+## As built (v1, 2026-11-22)
+
+Repo layout (Cargo workspace, build on comrade with `cargo +1.98.1`; bottom needs Rust >= 1.95):
+- `proto/` -- `netmon-proto`: the wire format (`Snapshot` etc.). One JSON object per line, ~1 Hz, pushed to
+  every TCP client. Sizes KiB, rates B/s, clocks MHz, temps C, power W.
+- `collector/` -- `netmon-collector` (std + libc + serde_json, no async). Modules: `cpu` (/proc/stat, cpufreq,
+  k10temp/coretemp), `mem` (meminfo, /proc/swaps without zram, zram mm_stat, zswap from meminfo), `gpu_amd`
+  (sysfs + hwmon; VCN/JPEG from gpu_metrics = Rust port of `amdgpu_media.hpp`, offsets via offsetof() on the
+  vendored kernel header, unit-tested; fallback vcn_busy_percent; iGPU = gpu_metrics format 2.x/3.x),
+  `gpu_intel` + `perf` (perf_event_open on the i915 PMU: rcs=3D, vcs=VID, vecs=VE, bcs=BLT, busiest instance;
+  RAPL energy-gpu / energy-pkg -> watts), `procs` (/proc/<pid>/stat, DRM fdinfo per process: drm-pdev,
+  drm-client-id dedup, drm-engine-* ns deltas incl. capacity, drm-memory/resident-*), `netdisk`.
+  "Off" flags are computed collector-side (it has the history): CPU_HOG >= 90 % of a core, MEM_HOG >= 15 % RAM,
+  GROWING >= 30 MiB/min over ~2 min and near-monotone, GPU (3D >= 1 %), MEDIA (VCN/VID/VE >= 0.5 %),
+  DSTATE >= 3 samples, ZOMBIE >= 5 samples, SPIKE (>= 50 % and > 4x its own 30-sample average + 10).
+  Sent per snapshot: flagged + GPU clients + top 30 CPU + top 20 RSS, max 80.
+  Cost control: process table every 2 samples (`--proc-every`), fd walk for DRM fds only for new pids every 5 s
+  and for all every 30 s. `NETMON_PROFILE=1` prints per-section thread CPU time.
+- `viewer/` -- bottom 0.14.1 (MIT, Clement Tsang) vendored unmodified in the first commit, then patched:
+  `src/netmon/` (client threads, model/history, draw), `src/bin/netmon.rs`, `pub mod netmon` in `lib.rs`,
+  Cargo.toml (netmon bin, netmon-proto dep, serde_json non-optional, profiles moved to the workspace root).
+  The expanded graphs use bottom's own `TimeGraph` (vendored ratatui chart, braille). The compact strips are
+  netmon's own: braille, filled from the bottom, 2 samples per cell, newest at the right edge, 1 or 2 rows high.
+  Build: `cargo build --release -p bottom --bin netmon --no-default-features` (no nvidia/battery/zfs).
+- `deploy/` -- `deploy.sh` (build + install both machines + setcap + units), `units/`, `bin/netmon-session`,
+  `bin/netmon-loop`, `tmux-netmon.conf`.
+
+Running (units + ports: `docs-consolidated/40-services.md` "netmon"): collectors on `100.108.8.60:9851` and
+`100.109.55.11:9851`; viewer in tmux session `netmon` on the Dell (`ssh -t genosse@comintern.taile6163a.ts.net
+tmux attach -t netmon`); `~/.local/bin/netmon` runs locally on comrade too.
+
+Layout: >= 100 columns (or a short terminal >= 72 wide): machines side by side, comrade 3/5 of the width with the
+BIG process panel, the Dell 2/5 with the small one; narrower: groups stacked, then comrade's panel (2/3 of the
+rest) and the Dell's. Per group: CPU, dGPU, iGPU strips (2 rows high when the screen is tall: values + MHz,
+temp, W on row 1; load / GPU name + VCN/VID/VE on row 2), a "memory" field (RAM, zram, zswap if any, swap, VRAM
+per GPU, Intel iGPU = client memory in shared RAM), one net/disk line. Value columns share one width per group so
+the graphs line up. Offline (> 3.5 s without data): the group greys out, title "last seen HH:MM:SS (Ns ago) ·
+reconnecting" + the socket error; the client thread reconnects every 2 s.
+
+Click wiring: crossterm mouse capture; every frame records the rect of each strip / memory field / net line /
+process panel (`Ui::hits`); a left-button press opens that target as a popup (CPU: graph + per-core strips;
+GPU: graph of use + engines + memory, clocks/temps/power, DRM clients on that GPU; memory: all pools; net/disk;
+process panel: full-screen process list), any click or Esc closes. Keyboard: Tab / Shift-Tab / arrows move a
+focus, Enter / Space toggles, q quits (the loop restarts it). tmux needs `mouse on` for the session (set).
+Verified headless by sending the SGR mouse sequence `ESC[<0;col;rowM` into the pane.
+
+Process markers: `!` CPU hog, `M` memory hog, `▲` growing (orange), `↑` spike (amber), `●` GPU (machine colour),
+`◆` media engine (violet), `D` / `Z` reversed pink. Abnormal ones (D, Z, growing, spike, mem hog) are pinned to the
+top; the rest sort by max(CPU, GPU 3D, 2x media).
+
+Known rough edges (v1):
+- GPU use per process is visible only for processes of the collector's own user (fd / fdinfo of other users,
+  e.g. root's Xorg on comrade, need CAP_SYS_PTRACE). GPU device totals are always complete.
+- comrade has no cap_perfmon -> no CPU package watts there (the Dell shows them).
+- History is the viewer's own (10 min ring, starts empty on viewer restart).
+- No config file yet; machines / colours via `--machine`, defaults compiled in.
+- Pixel: not in v1 (see Open).

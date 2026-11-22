@@ -1,0 +1,9 @@
+#!/bin/bash
+# DESC: run the netmon viewer forever (restart 2 s after it exits / is quit with q)
+# TAGS: netmon monitor
+# ARGS: passed to netmon
+export TERM="${TERM:-tmux-256color}"
+while true; do
+    "$HOME/.local/bin/netmon" "$@"
+    sleep 2
+done
