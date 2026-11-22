@@ -26,6 +26,8 @@ pub(crate) mod constants;
 pub(crate) mod event;
 pub mod options;
 pub mod widgets;
+/// netmon fork: the remote multi-machine viewer (`netmon` binary).
+pub mod netmon;
 
 use std::{
     boxed::Box,
