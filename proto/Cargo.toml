@@ -1,0 +1,9 @@
+[package]
+name = "netmon-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Wire format shared by netmon-collector and the netmon viewer"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
