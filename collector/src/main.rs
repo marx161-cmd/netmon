@@ -280,7 +280,8 @@ fn main() {
                 print!("{line}");
                 return;
             }
-        } else {
+        } else if !first {
+            // the first sample has no deltas yet (CPU 0 %, rates 0): only publish from the second on
             let (m, cv) = &*shared;
             let mut g = m.lock().unwrap();
             g.seq += 1;
