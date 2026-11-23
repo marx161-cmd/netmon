@@ -36,7 +36,12 @@ enum GpuDev {
 struct Shared {
     seq: u64,
     line: Arc<String>,
+    /// History backlog: the last ~10 min of samples (procs stripped, `bl: true`), oldest first.
+    backlog: std::collections::VecDeque<Arc<String>>,
 }
+
+/// Backlog length in time; the sample count follows from the interval.
+const BACKLOG_SECS: u64 = 600;
 
 fn find_gpus(cpu_model: &str) -> Vec<GpuDev> {
     let mut out = Vec::new();
@@ -105,7 +110,24 @@ fn self_cost(prev: &mut (u64, Instant), hz: f64, pkb: u64) -> (f32, u64) {
 fn serve_client(mut s: TcpStream, shared: Arc<(Mutex<Shared>, Condvar)>) {
     let _ = s.set_nodelay(true);
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut seen = 0u64;
+    // First the backlog (one write), then the current live line, then every new one.
+    let (backlog, cur) = {
+        let g = shared.0.lock().unwrap();
+        (g.backlog.iter().cloned().collect::<Vec<_>>(), g.seq)
+    };
+    let mut seen = cur.saturating_sub(1);
+    if !backlog.is_empty() {
+        let mut buf = String::with_capacity(backlog.iter().map(|l| l.len()).sum());
+        for l in &backlog {
+            buf.push_str(l);
+        }
+        drop(backlog);
+        let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+        if s.write_all(buf.as_bytes()).is_err() {
+            return;
+        }
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    }
     loop {
         let line = {
             let (m, cv) = &*shared;
@@ -172,7 +194,7 @@ fn main() {
     let pkb = page_kb();
     let mut selfprev = (0u64, Instant::now());
 
-    let shared = Arc::new((Mutex::new(Shared { seq: 0, line: Arc::new(String::new()) }), Condvar::new()));
+    let shared = Arc::new((Mutex::new(Shared { seq: 0, line: Arc::new(String::new()), backlog: Default::default() }), Condvar::new()));
     if !once {
         let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
             eprintln!("netmon-collector: cannot bind {bind}: {e}");
@@ -272,9 +294,16 @@ fn main() {
             procs: plist,
             self_cpu,
             self_rss,
+            bl: false,
         };
         let mut line = serde_json::to_string(&snap).unwrap_or_default();
         line.push('\n');
+        // the backlog copy: same sample without the process list (~1 KB instead of ~10)
+        let mut snap = snap;
+        snap.procs = Vec::new();
+        snap.bl = true;
+        let mut bl_line = serde_json::to_string(&snap).unwrap_or_default();
+        bl_line.push('\n');
         if once {
             if !first {
                 print!("{line}");
@@ -286,6 +315,11 @@ fn main() {
             let mut g = m.lock().unwrap();
             g.seq += 1;
             g.line = Arc::new(line);
+            g.backlog.push_back(Arc::new(bl_line));
+            let keep = (BACKLOG_SECS * 1000 / interval_ms.max(100)) as usize;
+            while g.backlog.len() > keep {
+                g.backlog.pop_front();
+            }
             cv.notify_all();
         }
         first = false;

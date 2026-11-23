@@ -5,10 +5,16 @@
 //! a line small (a few KB). All sizes are KiB, rates are bytes/second, clocks MHz,
 //! temperatures degrees C, power W, loads percent (0..100, per core for processes).
 //! Missing / unsupported values are `null` (Option::None) or an empty list.
+//!
+//! History backlog (v2): right after a client connects, the collector first sends
+//! its last ~10 min of snapshots, oldest first, each with `"bl":true` and an empty
+//! `procs` list, then the live stream (lines without `bl`). Readers that do not
+//! know `bl` just see older snapshots first; the field is omitted on live lines,
+//! so a live line is byte-for-byte the v1 format.
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 pub const DEFAULT_PORT: u16 = 9851;
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -32,6 +38,13 @@ pub struct Snapshot {
     /// The collector's own cost: CPU percent of one core, RSS KiB.
     pub self_cpu: f32,
     pub self_rss: u64,
+    /// Part of the history backlog sent on connect (not a live sample).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bl: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
