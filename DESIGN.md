@@ -1,6 +1,6 @@
 # netmon -- network-wide system monitor (design notes + as built)
 
-Started 2026-11-22 ~02:20 with the user. Status: v1 BUILT + LIVE 2026-11-22 ~02:50 (see "As built (v1)" at the end).
+Started 2026-11-22 ~02:20 with the user. Status: v1 BUILT + LIVE 2026-11-22 ~02:50; v2 BUILT + LIVE 2026-11-23 ~12:25 (see "As built (v2)" at the end).
 
 ## Why
 btop's fixed box layout scales badly to small screens (user). bottom (ratatui, MIT; `~/.local/bin/btm` 0.14.1 +
@@ -102,7 +102,7 @@ Known rough edges (v1):
 - GPU use per process is visible only for processes of the collector's own user (fd / fdinfo of other users,
   e.g. root's Xorg on comrade, need CAP_SYS_PTRACE). GPU device totals are always complete.
 - comrade has no cap_perfmon -> no CPU package watts there (the Dell shows them).
-- History is the viewer's own (10 min ring, starts empty on viewer restart).
+- History is the viewer's own (10 min ring, starts empty on viewer restart). [fixed in v2: collector backlog]
 - No config file yet; machines / colours via `--machine`, defaults compiled in.
 - Pixel: not in v1 (see Open).
 
@@ -128,3 +128,45 @@ BIG GRAPHS (popups), bottom style:
 - Zoom with + / - over the whole history window (10 min).
 - HISTORY SURVIVES VIEWER RESTARTS: each collector keeps the last 10 min of its own snapshots in memory and sends
   them as a backlog right after a client connects (then the live stream); the viewer fills its rings from it.
+
+## As built (v2, 2026-11-23)
+
+Supersedes the v1 "Layout", "Click wiring" (targets) and strip notes above; process panels, markers, colours,
+offline greying, narrow stacking and keyboard wiring are unchanged.
+
+Wire format (`proto/`, PROTO_VERSION 2, backward-tolerant): `Snapshot` gained `bl: bool` (serde default, omitted
+when false -> a live line is byte-for-byte v1). Collector (`collector/src/main.rs`): every published sample is also
+serialised WITHOUT its process list into a ring of the last 600 lines (`BACKLOG_SECS` = 600 / interval) -- ~1.3 KB
+each, ~0.8 MB total, RSS stays a few MB. A new client gets the whole ring in one write (oldest first, `"bl":true`),
+then the current live line immediately, then the stream. A v1 viewer just sees older snapshots first (harmless).
+Viewer (`client.rs`): backlog lines are held until the first live line, then sent as `Msg::Backlog(.., live_t)`;
+`Machine::ingest_backlog` places each sample at `now - (live_t - t)` (collector-relative, so clock skew between
+machines does not matter) and skips samples already held (`last_t`, collector time) -> a reconnect fills the gap,
+nothing doubles. Collector restart = its history starts empty (in memory only, by design).
+
+Main view per machine (`draw.rs` `draw_group`), one block per device:
+1. `CPU` total strip (sh rows: % GHz temp W / load) + per-core grid of 1-row mini strips `cN <strip> NN`
+   (`core_cols`: as few rows as fit with cells >= 22 wide, cores spread evenly -> comrade 4x3, Dell 3x2 at 200 cols).
+2. per GPU (collector order: dGPUs first): divider `╌ dGPU · RX 9060 XT ╌`, `load` strip (% MHz temp W / engines),
+   `VRAM` fill bar (AMD used/total + gtt; Intel UHD 630 = DRM client memory as a fraction of RAM, "shared RAM").
+3. `╌ memory ╌`: RAM, zram, zswp (if any), swap as FILL BARS (left to right, eighth-cell resolution, machine colour
+   brightening to the right, faint `─` track; value turns amber >= 90 %). zram fill = data stored / disksize
+   (text unchanged: RAM used incl. overhead, stored→compressed, ratio). zswap fill = pool / RAM.
+4. net / disk line. Value columns share one width per group so graphs/bars line up.
+Click targets: the whole CPU block, each GPU block (divider .. VRAM), the memory block, the net line, process panels.
+
+Popups: netmon's own braille graph (`tgraph`; bottom's TimeGraph no longer used by netmon): time on x over the zoom
+window (`+`/`=` in, `-`/`_` out: 30 s, 1, 2, 5, 10 min; default 10 min; shown top right), y labels top/mid/0, faint
+50 % guide, legend column on the right with live values (dropped when narrow). Per dot column the max sample;
+zoomed in, a sample is held across columns. FILLED (area under the line, vertical brightness gradient; later
+series win the cell colour) everywhere except the CPU per-core graph, which is LINES (one pastel hue per core,
+total in the machine colour, bold, drawn on top). CPU popup: per-core + total lines, legend `cN NN% G.GG`,
+temperature in its own filled graph below (scale max(100 °C, peak)). GPU popup: load + engines (VCN/JPEG; VID/VE/BLT)
+filled; VRAM (+GTT) % in its own graph (Intel: client memory in KiB, auto scale); details + DRM clients below.
+Memory popup: RAM/zram/zswap/swap filled + bars. Net/disk popup: four rates filled, shared auto scale.
+
+Verified 2026-11-23 headless (tmux 200x60, 120x50, 80x60; SGR clicks on CPU / iGPU / memory; zoom keys) and the
+backlog by `nc` against a test collector on 127.0.0.1 (367 bl lines, oldest first, procs empty, then live with procs).
+Rough edges: per-core graph at full load is a dense band (inherent to 12 lines at ~100 %); in a filled multi-series
+graph a cell shows one colour (the later series where both have dots).
+
