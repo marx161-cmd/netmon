@@ -1,8 +1,9 @@
-//! netmon layout: per machine a colour-coded group of thin history strips
-//! (CPU, each GPU, every memory kind), a net/disk line, and its own process
-//! panel. Clicking a strip opens a full graph (bottom's TimeGraph) as a popup.
+//! netmon layout (v2): per machine a colour-coded group with one block per
+//! device -- CPU (total history strip + a per-core grid of mini strips), each
+//! GPU ("load" strip + "VRAM" fill bar), memory (fill bars), a net/disk line --
+//! and its own process panel. Clicking a block opens its big graphs as a popup
+//! (netmon's own braille graphs: filled, or lines for the per-core CPU graph).
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -10,19 +11,14 @@ use netmon_proto::{Gpu, Proc, Snapshot, flag};
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::{Constraint, Position, Rect},
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
-    symbols::Marker,
     text::Line,
-    widgets::{Block, BorderType, Borders, Clear},
+    widgets::{Block, BorderType, Borders, Clear, Widget},
 };
-use timeless::data::ChunkedData;
 
 use super::fmt;
-use super::model::{Machine, pct};
-use crate::canvas::components::time_series::{
-    AxisBound, ChartScaling, GraphData, LegendConstraints, LegendPosition, TimeGraph,
-};
+use super::model::{History, Machine, pct};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -33,17 +29,34 @@ pub enum Target {
     Procs(usize),
 }
 
+/// Graph windows for +/- zoom, seconds (the history ring is 10 min).
+pub const WINDOWS: [f32; 5] = [30.0, 60.0, 120.0, 300.0, 600.0];
+
 #[derive(Default)]
 pub struct Ui {
     pub expanded: Option<Target>,
     /// Keyboard focus (Tab cycles through the clickable targets).
     pub focus: Option<Target>,
     pub hits: Vec<(Rect, Target)>,
+    /// Zoom steps in from the full 10 min window (0 = 10 min).
+    pub zoom_in: usize,
 }
 
 impl Ui {
     pub fn hit(&self, x: u16, y: u16) -> Option<Target> {
         self.hits.iter().find(|(r, _)| r.contains(Position::new(x, y))).map(|(_, t)| t.clone())
+    }
+
+    pub fn window(&self) -> f32 {
+        WINDOWS[WINDOWS.len() - 1 - self.zoom_in.min(WINDOWS.len() - 1)]
+    }
+
+    pub fn zoom(&mut self, inward: bool) {
+        if inward {
+            self.zoom_in = (self.zoom_in + 1).min(WINDOWS.len() - 1);
+        } else {
+            self.zoom_in = self.zoom_in.saturating_sub(1);
+        }
     }
 }
 
@@ -64,7 +77,7 @@ fn rgb(c: Color) -> (f32, f32, f32) {
 
 fn scale(c: Color, k: f32) -> Color {
     let (r, g, b) = rgb(c);
-    Color::Rgb((r * k) as u8, (g * k) as u8, (b * k) as u8)
+    Color::Rgb((r * k).min(255.0) as u8, (g * k).min(255.0) as u8, (b * k).min(255.0) as u8)
 }
 
 /// Colours of one machine group (greyed when its collector is gone).
@@ -146,6 +159,38 @@ fn strip(buf: &mut Buffer, area: Rect, data: Option<&VecDeque<f32>>, max: f32, p
     }
 }
 
+/// Horizontal fill bar, left to right: empty = 0, full = 1 (eighth-cell resolution).
+fn bar(buf: &mut Buffer, area: Rect, frac: f32, p: Pal) {
+    const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let w = area.width as usize;
+    if w == 0 || area.height == 0 {
+        return;
+    }
+    let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 } * w as f32;
+    let mut full = f.floor() as usize;
+    let mut rem = ((f - full as f32) * 8.0).round() as usize;
+    if rem == 8 {
+        full += 1;
+        rem = 0;
+    }
+    // a non-zero value always shows at least a sliver
+    if full == 0 && rem == 0 && frac > 0.0 {
+        rem = 1;
+    }
+    for i in 0..w {
+        let Some(cell) = buf.cell_mut(Position::new(area.x + i as u16, area.y)) else { continue };
+        let k = 0.55 + 0.45 * (i as f32 / (w.max(2) - 1) as f32);
+        let on = if p.online { scale(p.main, k) } else { p.dim };
+        if i < full {
+            cell.set_char('█').set_fg(on);
+        } else if i == full && rem > 0 {
+            cell.set_char(EIGHTHS[rem]).set_fg(on);
+        } else {
+            cell.set_char('─').set_fg(p.faint);
+        }
+    }
+}
+
 /// Text pieces right of a strip; dropped from the end until they fit.
 #[derive(Clone, Default)]
 struct Parts(Vec<(String, Style)>);
@@ -175,13 +220,20 @@ impl Parts {
     }
 }
 
-/// One labelled strip line (height h). Returns its rect for hit-testing.
+/// What sits in the graph column of a labelled line.
+enum Viz<'a> {
+    /// History strip of a series with its full-scale value.
+    Strip(Option<&'a VecDeque<f32>>, f32),
+    /// Fill bar, fraction 0..1.
+    Bar(f32),
+}
+
+const LABEL_W: u16 = 5;
+
+/// One labelled line (strip or bar, height h) with its value text. Returns its rect.
 #[allow(clippy::too_many_arguments)]
-fn strip_line(
-    buf: &mut Buffer, area: Rect, label: &str, data: Option<&VecDeque<f32>>, max: f32, rows: Vec<Parts>, p: Pal,
-    focused: bool, vw_fixed: u16,
-) -> Rect {
-    let lw = 5u16.min(area.width);
+fn viz_line(buf: &mut Buffer, area: Rect, label: &str, viz: Viz<'_>, rows: Vec<Parts>, p: Pal, focused: bool, vw_fixed: u16) -> Rect {
+    let lw = LABEL_W.min(area.width);
     let lstyle = if focused {
         Style::default().fg(p.main).add_modifier(Modifier::BOLD | Modifier::REVERSED)
     } else {
@@ -195,7 +247,10 @@ fn strip_line(
     let rows: Vec<Parts> = rows.into_iter().map(|r| r.fit(vw as usize)).collect();
     let gx = area.x + lw + 1;
     let gw = area.width.saturating_sub(lw + 1 + vw + 1);
-    strip(buf, Rect::new(gx, area.y, gw, area.height), data, max, p);
+    match viz {
+        Viz::Strip(data, max) => strip(buf, Rect::new(gx, area.y, gw, area.height), data, max, p),
+        Viz::Bar(frac) => bar(buf, Rect::new(gx, area.y, gw, 1), frac, p),
+    }
     let vx = gx + gw + 1;
     for (i, r) in rows.iter().enumerate().take(area.height as usize) {
         r.draw(buf, vx, area.y + i as u16, vw);
@@ -203,7 +258,7 @@ fn strip_line(
     area
 }
 
-/// Common value-column width for a set of strips, so their graphs line up.
+/// Common value-column width for a set of lines, so their graphs line up.
 fn value_width(rows: &[&Vec<Parts>], line_w: u16) -> u16 {
     let maxv = (line_w as usize * 55 / 100).max(8);
     rows.iter().flat_map(|r| r.iter()).map(|p| p.width().min(maxv)).max().unwrap_or(0) as u16
@@ -221,15 +276,24 @@ fn hot(v: f32, warn: f32, s: String, p: Pal) -> (String, Style) {
     if p.online && v >= warn { (s, Style::default().fg(AMBER)) } else { extra(s, p) }
 }
 
+/// Main value of a fill bar: amber when the pool is nearly full.
+fn fill_val(frac_pct: f32, s: String, p: Pal) -> (String, Style) {
+    if p.online && frac_pct >= 90.0 { (s, Style::default().fg(AMBER).add_modifier(Modifier::BOLD)) } else { main_val(s, p) }
+}
+
 // ---------------------------------------------------------------------------
 // Machine group
 
+fn avg_mhz(s: &Snapshot) -> u32 {
+    if s.cpu.mhz.is_empty() { 0 } else { (s.cpu.mhz.iter().map(|m| *m as u64).sum::<u64>() / s.cpu.mhz.len() as u64) as u32 }
+}
+
 fn cpu_rows(s: &Snapshot, p: Pal, h: u16) -> Vec<Parts> {
-    let avg_mhz = if s.cpu.mhz.is_empty() { 0 } else { s.cpu.mhz.iter().map(|m| *m as u64).sum::<u64>() / s.cpu.mhz.len() as u64 };
     let mut a = vec![main_val(fmt::pct(s.cpu.tot), p)];
     let mut b = Vec::new();
-    if avg_mhz > 0 {
-        a.push(extra(fmt::mhz(avg_mhz as u32), p));
+    let mhz = avg_mhz(s);
+    if mhz > 0 {
+        a.push(extra(fmt::mhz(mhz), p));
     }
     if let Some(t) = s.cpu.temp {
         a.push(hot(t, 85.0, format!("{t:.0}°C"), p));
@@ -237,17 +301,29 @@ fn cpu_rows(s: &Snapshot, p: Pal, h: u16) -> Vec<Parts> {
     if let Some(w) = s.cpu.pw {
         a.push(extra(format!("{w:.0}W"), p));
     }
-    b.push(extra(format!("load {:.1} {:.1} {:.1}", s.load[0], s.load[1], s.load[2]), p));
-    if h >= 2 { vec![Parts(a), Parts(b)] } else { vec![Parts(a)] }
+    let ld = extra(format!("load {:.1} {:.1} {:.1}", s.load[0], s.load[1], s.load[2]), p);
+    if h >= 2 {
+        b.push(ld);
+        vec![Parts(a), Parts(b)]
+    } else {
+        a.push(ld);
+        vec![Parts(a)]
+    }
+}
+
+fn eng_parts(g: &Gpu, p: Pal) -> Vec<(String, Style)> {
+    g.eng
+        .iter()
+        .map(|(e, v)| {
+            let st = if p.online && *v >= 1.0 { Style::default().fg(VIOLET).add_modifier(Modifier::BOLD) } else { Style::default().fg(p.soft) };
+            (format!("{e} {}", fmt::pct(*v)), st)
+        })
+        .collect()
 }
 
 fn gpu_rows(g: &Gpu, p: Pal, h: u16) -> Vec<Parts> {
     let mut a = vec![main_val(g.use_.map_or("--".into(), fmt::pct), p)];
-    let mut eng = Vec::new();
-    for (e, v) in &g.eng {
-        let st = if p.online && *v >= 1.0 { Style::default().fg(VIOLET).add_modifier(Modifier::BOLD) } else { Style::default().fg(p.soft) };
-        eng.push((format!("{e} {}", fmt::pct(*v)), st));
-    }
+    let eng = eng_parts(g, p);
     let mut info = Vec::new();
     if let Some(c) = g.sclk {
         info.push(extra(fmt::mhz(c), p));
@@ -260,9 +336,7 @@ fn gpu_rows(g: &Gpu, p: Pal, h: u16) -> Vec<Parts> {
     }
     if h >= 2 {
         a.extend(info);
-        let mut b = vec![(fmt::trunc(&g.name, 12), Style::default().fg(p.dim))];
-        b.extend(eng);
-        vec![Parts(a), Parts(b)]
+        vec![Parts(a), Parts(eng)]
     } else {
         a.extend(eng);
         a.extend(info);
@@ -270,34 +344,51 @@ fn gpu_rows(g: &Gpu, p: Pal, h: u16) -> Vec<Parts> {
     }
 }
 
+/// The VRAM fill of a GPU: (fraction 0..1, value text). Intel iGPU: client memory in shared RAM.
+fn vram(g: &Gpu, ram_total: u64, p: Pal) -> Option<(f32, Parts)> {
+    if let (Some(u), Some(t)) = (g.vram_used, g.vram_total) {
+        let pc = pct(u, t);
+        let mut parts = vec![fill_val(pc, fmt::pct(pc), p), extra(format!("{}/{}", fmt::kib(u), fmt::kib(t)), p)];
+        if let Some(gu) = g.gtt_used {
+            parts.push(extra(format!("gtt {}", fmt::kib(gu)), p));
+        }
+        Some((pc / 100.0, Parts(parts)))
+    } else {
+        g.sys_used.map(|u| (pct(u, ram_total) / 100.0, Parts(vec![main_val(fmt::kib(u), p), extra("shared RAM".into(), p)])))
+    }
+}
+
 struct MemItem {
     label: String,
     key: String,
-    max: f32,
+    /// Fill 0..1 of the pool.
+    frac: f32,
     parts: Parts,
 }
 
 fn mem_items(s: &Snapshot, p: Pal) -> Vec<MemItem> {
     let m = &s.mem;
     let mut v = Vec::new();
+    let ram = pct(m.used, m.total);
     v.push(MemItem {
         label: "RAM".into(),
         key: "mem.ram".into(),
-        max: 100.0,
+        frac: ram / 100.0,
         parts: Parts(vec![
-            main_val(fmt::pct(pct(m.used, m.total)), p),
+            fill_val(ram, fmt::pct(ram), p),
             extra(format!("{}/{}", fmt::kib(m.used), fmt::kib(m.total)), p),
             extra(format!("avail {}", fmt::kib(m.avail)), p),
         ]),
     });
     if let Some(z) = &m.zram {
         let ratio = if z.compr > 0 { z.orig as f32 / z.compr as f32 } else { 0.0 };
+        let fill = pct(z.orig, z.size);
         v.push(MemItem {
             label: "zram".into(),
             key: "mem.zram".into(),
-            max: 100.0,
+            frac: fill / 100.0,
             parts: Parts(vec![
-                main_val(fmt::kib(z.used), p),
+                fill_val(fill, fmt::kib(z.used), p),
                 extra(format!("{}→{}", fmt::kib(z.orig), fmt::kib(z.compr)), p),
                 extra(if ratio > 0.0 { format!("x{ratio:.1}") } else { String::new() }, p),
             ]),
@@ -307,50 +398,20 @@ fn mem_items(s: &Snapshot, p: Pal) -> Vec<MemItem> {
         v.push(MemItem {
             label: "zswp".into(),
             key: "mem.zswap".into(),
-            max: 100.0,
+            frac: pct(pool, m.total) / 100.0,
             parts: Parts(vec![main_val(fmt::kib(pool), p), extra(format!("{}→{}", fmt::kib(stored), fmt::kib(pool)), p)]),
         });
     }
     if m.swap_total > 0 {
+        let sw = pct(m.swap_used, m.swap_total);
         v.push(MemItem {
             label: "swap".into(),
             key: "mem.swap".into(),
-            max: 100.0,
-            parts: Parts(vec![
-                main_val(fmt::pct(pct(m.swap_used, m.swap_total)), p),
-                extra(format!("{}/{}", fmt::kib(m.swap_used), fmt::kib(m.swap_total)), p),
-            ]),
+            frac: sw / 100.0,
+            parts: Parts(vec![fill_val(sw, fmt::pct(sw), p), extra(format!("{}/{}", fmt::kib(m.swap_used), fmt::kib(m.swap_total)), p)]),
         });
     }
-    for (i, g) in s.gpus.iter().enumerate() {
-        let short = short_gpu(g);
-        if let (Some(u), Some(t)) = (g.vram_used, g.vram_total) {
-            let mut parts = vec![main_val(fmt::pct(pct(u, t)), p), extra(format!("{}/{}", fmt::kib(u), fmt::kib(t)), p)];
-            if let Some(gu) = g.gtt_used {
-                parts.push(extra(format!("gtt {}", fmt::kib(gu)), p));
-            }
-            v.push(MemItem { label: format!("v{short}"), key: format!("gpu{i}.vram"), max: 100.0, parts: Parts(parts) });
-        } else if let Some(u) = g.sys_used {
-            v.push(MemItem {
-                label: format!("v{short}"),
-                key: format!("gpu{i}.vram"),
-                max: 100.0,
-                parts: Parts(vec![main_val(fmt::kib(u), p), extra("shared RAM".into(), p)]),
-            });
-        }
-    }
     v
-}
-
-/// "RX 9060 XT" -> "9060", "Radeon 760M" -> "760M", "UHD 630" -> "630"
-fn short_gpu(g: &Gpu) -> String {
-    g.name
-        .split_whitespace()
-        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .unwrap_or(&g.kind)
-        .chars()
-        .take(4)
-        .collect()
 }
 
 fn netdisk_parts(s: &Snapshot, p: Pal) -> Parts {
@@ -369,13 +430,31 @@ fn netdisk_parts(s: &Snapshot, p: Pal) -> Parts {
     Parts(v)
 }
 
-/// Rows a machine's top group needs with strip height `sh`.
-fn group_rows(s: Option<&Snapshot>, sh: u16) -> u16 {
+/// Minimum width of one per-core cell ("c11 <strip> 100").
+const CORE_CELL_MIN: usize = 22;
+
+/// Cores per row of the main-view grid for `n` cores in an inner width `w`:
+/// as few rows as fit, then the cores spread evenly over them.
+fn core_cols(n: usize, w: u16) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let fit = ((w as usize + 1) / (CORE_CELL_MIN + 1)).clamp(1, n);
+    let rows = n.div_ceil(fit);
+    n.div_ceil(rows)
+}
+
+fn core_rows(n: usize, w: u16) -> u16 {
+    if n == 0 { 0 } else { n.div_ceil(core_cols(n, w)) as u16 }
+}
+
+/// Rows a machine's top group needs with strip height `sh` at outer width `w`.
+fn group_rows(s: Option<&Snapshot>, sh: u16, w: u16) -> u16 {
     let Some(s) = s else { return 4 };
-    let mem = 1 + s.mem.zram.is_some() as u16 + s.mem.zswap.is_some() as u16 + (s.mem.swap_total > 0) as u16
-        + s.gpus.iter().filter(|g| g.vram_total.is_some() || g.sys_used.is_some()).count() as u16;
-    // borders + strips + "memory" divider + mem strips + divider + net/disk line
-    2 + sh * (1 + s.gpus.len() as u16) + 1 + mem + 1 + 1
+    let mem = 1 + s.mem.zram.is_some() as u16 + s.mem.zswap.is_some() as u16 + (s.mem.swap_total > 0) as u16;
+    let gpus: u16 = s.gpus.iter().map(|g| 1 + sh + (g.vram_total.is_some() || g.sys_used.is_some()) as u16).sum();
+    // borders + CPU strip + core grid + GPU blocks + "memory" divider + mem bars + divider + net/disk line
+    2 + sh + core_rows(s.cpu.cores.len(), w.saturating_sub(2)) + gpus + 1 + mem + 1 + 1
 }
 
 fn title_line(m: &Machine, p: Pal) -> (Line<'static>, Line<'static>) {
@@ -432,12 +511,41 @@ fn block(m: &Machine, p: Pal, width: u16) -> Block<'static> {
     if (l.width() + r.width() + 4) as u16 <= width { b.title_top(r) } else { b }
 }
 
-fn divider(buf: &mut Buffer, x: u16, y: u16, w: u16, label: &str, p: Pal) {
+fn divider(buf: &mut Buffer, x: u16, y: u16, w: u16, label: &str, p: Pal, focused: bool) {
     let line: String = "╌".repeat(w as usize);
     buf.set_stringn(x, y, &line, w as usize, Style::default().fg(p.faint));
     if !label.is_empty() {
-        buf.set_stringn(x + 1, y, format!(" {label} "), w.saturating_sub(1) as usize, Style::default().fg(p.dim));
+        let st = if focused { Style::default().fg(p.main).add_modifier(Modifier::BOLD | Modifier::REVERSED) } else { Style::default().fg(p.dim) };
+        buf.set_stringn(x + 1, y, format!(" {label} "), w.saturating_sub(1) as usize, st);
     }
+}
+
+/// The per-core grid: "cN <strip> NN" cells, `cols` per row.
+fn core_grid(buf: &mut Buffer, x: u16, y: u16, w: u16, rows_avail: u16, s: &Snapshot, hist: &History, p: Pal) -> u16 {
+    let n = s.cpu.cores.len();
+    if n == 0 {
+        return 0;
+    }
+    let cols = core_cols(n, w);
+    let rows = n.div_ceil(cols) as u16;
+    // cell + 1 gap; the remainder goes one column each to the leftmost cells
+    let (cw, extra) = ((w + 1) / cols as u16, (w + 1) % cols as u16);
+    let lw = if n > 10 { 3 } else { 2 };
+    for (i, c) in s.cpu.cores.iter().enumerate() {
+        let (row, col) = ((i / cols) as u16, (i % cols) as u16);
+        if row >= rows_avail {
+            break;
+        }
+        let cx = x + col * cw + col.min(extra);
+        let this_w = cw - 1 + (col < extra) as u16;
+        let yy = y + row;
+        buf.set_stringn(cx, yy, format!("c{i}"), lw, Style::default().fg(p.dim));
+        let gw = this_w.saturating_sub(lw as u16 + 1 + 1 + 3);
+        strip(buf, Rect::new(cx + lw as u16 + 1, yy, gw, 1), hist.get(&format!("core{i}")), 100.0, p);
+        let st = if p.online && *c >= 90.0 { Style::default().fg(AMBER) } else { Style::default().fg(p.main) };
+        buf.set_stringn(cx + lw as u16 + 1 + gw + 1, yy, format!("{:>3.0}", c), 3, st);
+    }
+    rows.min(rows_avail)
 }
 
 fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui: &mut Ui) {
@@ -456,63 +564,79 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
     let x = inner.x;
     let focus = ui.focus.clone();
     let mut hits: Vec<(Rect, Target)> = Vec::new();
-    // CPU
     let crow = cpu_rows(s, p, sh);
     let grows: Vec<Vec<Parts>> = s.gpus.iter().map(|g| gpu_rows(g, p, sh)).collect();
+    let vrows: Vec<Option<(f32, Parts)>> = s.gpus.iter().map(|g| vram(g, s.mem.total, p)).collect();
+    let vparts: Vec<Vec<Parts>> = vrows.iter().flatten().map(|(_, pt)| vec![pt.clone()]).collect();
     let items = mem_items(s, p);
-    let item_rows: Vec<Vec<Parts>> = items.iter().map(|it| vec![Parts(it.parts.0.clone())]).collect();
+    let item_rows: Vec<Vec<Parts>> = items.iter().map(|it| vec![it.parts.clone()]).collect();
     let mut all: Vec<&Vec<Parts>> = vec![&crow];
     all.extend(grows.iter());
+    all.extend(vparts.iter());
     all.extend(item_rows.iter());
     let vw = value_width(&all, w);
-    let mut grows = grows.into_iter();
+    // 1. CPU: total strip + per-core grid
+    let cpu_top = y;
+    let t = Target::Cpu(mi);
     if y + sh <= bottom {
-        let t = Target::Cpu(mi);
-        let r = strip_line(buf, Rect::new(x, y, w, sh), "CPU", m.hist.get("cpu"), 100.0, crow, p, focus.as_ref() == Some(&t), vw);
-        hits.push((r, t));
+        viz_line(buf, Rect::new(x, y, w, sh), "CPU", Viz::Strip(m.hist.get("cpu"), 100.0), crow, p, focus.as_ref() == Some(&t), vw);
         y += sh;
+        y += core_grid(buf, x, y, w, bottom.saturating_sub(y), s, &m.hist, p);
+        hits.push((Rect::new(x, cpu_top, w, y - cpu_top), t));
     }
+    // 2./3. one block per GPU (dGPUs first, as the collector orders them)
+    let mut grows = grows.into_iter();
+    let mut vrows = vrows.into_iter();
     for (gi, g) in s.gpus.iter().enumerate() {
-        if y + sh > bottom {
+        let rows = grows.next().unwrap_or_default();
+        let vr = vrows.next().flatten();
+        if y + 1 + sh > bottom {
             break;
         }
         let t = Target::Gpu(mi, gi);
-        let key = format!("gpu{gi}");
-        let rows = grows.next().unwrap_or_default();
-        let r = strip_line(buf, Rect::new(x, y, w, sh), &g.kind, m.hist.get(&key), 100.0, rows, p, focus.as_ref() == Some(&t), vw);
-        hits.push((r, t));
+        let top = y;
+        divider(buf, x, y, w, &format!("{} · {}", g.kind, g.name), p, focus.as_ref() == Some(&t));
+        y += 1;
+        viz_line(buf, Rect::new(x, y, w, sh), "load", Viz::Strip(m.hist.get(&format!("gpu{gi}")), 100.0), rows, p, false, vw);
         y += sh;
+        if let Some((frac, parts)) = vr {
+            if y < bottom {
+                viz_line(buf, Rect::new(x, y, w, 1), "VRAM", Viz::Bar(frac), vec![parts], p, false, vw);
+                y += 1;
+            }
+        }
+        hits.push((Rect::new(x, top, w, y - top), t));
     }
-    // memory field
+    // 4. memory
+    let t = Target::Mem(mi);
+    let mem_top = y;
     if y < bottom {
-        divider(buf, x, y, w, "memory", p);
+        divider(buf, x, y, w, "memory", p, focus.as_ref() == Some(&t));
         y += 1;
     }
-    let mem_top = y;
-    let t = Target::Mem(mi);
-    let mfocus = focus.as_ref() == Some(&t);
     for it in items {
         if y >= bottom {
             break;
         }
-        strip_line(buf, Rect::new(x, y, w, 1), &it.label, m.hist.get(&it.key), it.max, vec![it.parts], p, mfocus && y == mem_top, vw);
+        viz_line(buf, Rect::new(x, y, w, 1), &it.label, Viz::Bar(it.frac), vec![it.parts], p, false, vw);
         y += 1;
     }
     if y > mem_top {
         hits.push((Rect::new(x, mem_top, w, y - mem_top), t));
     }
+    // 5. net / disk
     if y < bottom {
-        divider(buf, x, y, w, "", p);
+        divider(buf, x, y, w, "", p, false);
         y += 1;
     }
     if y < bottom {
         let t = Target::NetDisk(mi);
         let st = if focus.as_ref() == Some(&t) { Modifier::REVERSED } else { Modifier::empty() };
         let parts = netdisk_parts(s, p).fit(w as usize);
+        parts.draw(buf, x, y, w);
         if !st.is_empty() {
             buf.set_style(Rect::new(x, y, 4, 1), Style::default().add_modifier(st));
         }
-        parts.draw(buf, x, y, w);
         hits.push((Rect::new(x, y, w, 1), t));
     }
     ui.hits.extend(hits);
@@ -592,7 +716,7 @@ fn draw_procs(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, big: bool, 
         .title_top(Line::styled(format!(" {} processes ", m.cfg.name), title_style))
         .title_top(Line::styled(format!(" {n} ", ), Style::default().fg(p.dim)).right_aligned());
     if hint {
-        b = b.title_bottom(Line::styled(" click a strip: graph · esc: close · tab/enter: keys · q: quit ", Style::default().fg(scale(SOFT, 0.7))).right_aligned());
+        b = b.title_bottom(Line::styled(" click a block: graph · +/-: zoom · esc: close · tab/enter: keys · q: quit ", Style::default().fg(scale(SOFT, 0.7))).right_aligned());
     }
     let inner = b.inner(area);
     f.render_widget(b, area);
@@ -662,56 +786,240 @@ fn proc_table(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Expanded views (popup)
+// Big graphs (popups): braille, time on x over the zoom window, filled (btop
+// style, area under the line) or lines (per-core CPU), legend with live values.
 
-fn chunked(d: Option<&VecDeque<f32>>, n: usize) -> ChunkedData<f64> {
-    let mut c = ChunkedData::default();
-    if let Some(d) = d {
-        let skip = d.len().saturating_sub(n);
-        for v in d.iter().skip(skip) {
-            c.push(*v as f64);
+struct GSeries<'a> {
+    name: String,
+    data: Option<&'a VecDeque<f32>>,
+    color: Color,
+    bold: bool,
+    /// Live value shown in the legend.
+    val: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GKind {
+    Filled,
+    Lines,
+}
+
+/// Per dot column (oldest left, now right): the max sample that falls into it.
+/// Zoomed in (a sample spans several columns) the value is held across the gap.
+fn columns(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window: f32, cols: usize) -> Vec<Option<f32>> {
+    let mut out: Vec<Option<f32>> = vec![None; cols];
+    if cols == 0 {
+        return out;
+    }
+    let n = times.len().min(data.len());
+    let (ot, od) = (times.len() - n, data.len() - n);
+    let colw = window / cols as f32;
+    let mut newest: Option<usize> = None;
+    for i in (0..n).rev() {
+        let age = now.saturating_duration_since(times[ot + i]).as_secs_f32();
+        if age > window {
+            break;
+        }
+        let c = (((window - age) / colw) as usize).min(cols - 1);
+        let v = data[od + i];
+        out[c] = Some(out[c].map_or(v, |o| o.max(v)));
+        newest.get_or_insert(c);
+    }
+    let Some(newest) = newest else { return out };
+    let hold = (2.5 / colw).ceil() as usize;
+    let mut last: Option<(usize, f32)> = None;
+    for c in 0..=newest {
+        match out[c] {
+            Some(v) => last = Some((c, v)),
+            None => {
+                if let Some((lc, v)) = last {
+                    if c - lc <= hold {
+                        out[c] = Some(v);
+                    }
+                }
+            }
         }
     }
-    c
+    // the newest sample stays visible up to the right edge (it is < 1 interval old)
+    if let Some((lc, v)) = last {
+        for o in out.iter_mut().take(cols).skip(lc + 1) {
+            if (cols - 1 - lc) as f32 * colw <= 2.5 {
+                *o = Some(v);
+            }
+        }
+    }
+    out
 }
 
-struct Series {
-    name: String,
-    data: ChunkedData<f64>,
-    color: Color,
+fn window_label(secs: f32) -> String {
+    if secs < 60.0 { format!("{secs:.0}s") } else { format!("{:.0}m", secs / 60.0) }
 }
 
-fn graph(f: &mut Frame<'_>, area: Rect, title: String, times: &[Instant], series: &[Series], ymax: f64, ylabels: &[Cow<'_, str>], p: Pal) {
-    let x_min = -(times.len().saturating_sub(1).max(30) as f64) * 1000.0;
-    let tg = TimeGraph {
-        x_min,
-        hide_x_labels: false,
-        y_bounds: AxisBound::Max(ymax),
-        y_labels: ylabels,
-        graph_style: Style::default().fg(p.dim),
-        general_widget_style: Style::default(),
-        border_style: Style::default().fg(p.dim),
-        border_type: BorderType::Rounded,
-        title: title.into(),
-        is_selected: false,
-        is_expanded: true,
-        title_style: Style::default().fg(p.main).add_modifier(Modifier::BOLD),
-        legend_position: Some(LegendPosition::TopLeft),
-        legend_constraints: Some(LegendConstraints { width: Constraint::Percentage(50), height: Constraint::Percentage(80) }),
-        marker: Marker::Braille,
-        scaling: ChartScaling::Linear,
+#[allow(clippy::too_many_arguments)]
+fn tgraph(
+    buf: &mut Buffer, area: Rect, title: String, hist: &History, series: &[GSeries<'_>], ymax: f32, yfmt: &dyn Fn(f32) -> String,
+    window: f32, kind: GKind, p: Pal,
+) {
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.dim))
+        .title_top(Line::styled(title, Style::default().fg(p.main).add_modifier(Modifier::BOLD)))
+        .title_top(Line::styled(format!(" {} · +/- zoom ", window_label(window)), Style::default().fg(p.dim)).right_aligned());
+    let inner = b.inner(area);
+    b.render(area, buf);
+    if inner.width < 12 || inner.height < 3 {
+        return;
+    }
+    let ymax = if ymax > 0.0 { ymax } else { 1.0 };
+    let ylabels = [yfmt(ymax), yfmt(ymax / 2.0), yfmt(0.0)];
+    let ylw = ylabels.iter().map(|s| fmt::width(s)).max().unwrap_or(0) as u16 + 1;
+    // legend column on the right when there is room
+    let lw = series.iter().map(|s| 2 + fmt::width(&s.name) + 1 + fmt::width(&s.val)).max().unwrap_or(0) as u16 + 2;
+    let lw = if inner.width >= lw + ylw + 24 { lw } else { 0 };
+    let plot = Rect::new(inner.x + ylw, inner.y, inner.width - ylw - lw, inner.height - 1);
+    let (pw, ph) = (plot.width as usize, plot.height as usize);
+    // y labels (top, middle, bottom) + a faint guide at 50 %
+    let mid = (ph - 1) / 2;
+    for (row, s) in [(0usize, &ylabels[0]), (mid, &ylabels[1]), (ph - 1, &ylabels[2])] {
+        let lx = inner.x + ylw - 1 - (fmt::width(s) as u16).min(ylw - 1);
+        buf.set_stringn(lx, plot.y + row as u16, s, (ylw - 1) as usize, Style::default().fg(p.dim));
+    }
+    if ph >= 5 {
+        buf.set_stringn(plot.x, plot.y + mid as u16, "┈".repeat(pw), pw, Style::default().fg(scale(p.faint, 0.7)));
+    }
+    // x labels
+    let xl_y = plot.y + plot.height;
+    let st = Style::default().fg(p.dim);
+    buf.set_stringn(plot.x, xl_y, format!("-{}", window_label(window)), pw, st);
+    let ml = format!("-{}", window_label(window / 2.0));
+    buf.set_stringn(plot.x + (pw as u16 / 2).saturating_sub(fmt::width(&ml) as u16 / 2), xl_y, &ml, pw, st);
+    buf.set_stringn(plot.x + pw as u16 - 3, xl_y, "now", 3, st);
+    // braille grid: (bits, colour, bold) per cell, row 0 = top
+    let mut grid: Vec<(u8, Color, bool)> = vec![(0, Color::Reset, false); pw * ph];
+    let levels = ph * 4;
+    let now = Instant::now();
+    let dcols = pw * 2;
+    let order: Vec<usize> = match kind {
+        GKind::Filled => (0..series.len()).collect(),
+        // lines: the first series (e.g. the total) is drawn last = on top
+        GKind::Lines => (0..series.len()).rev().collect(),
     };
-    let data = series
-        .iter()
-        .map(|s| GraphData::default().time(times).values(&s.data).style(Style::default().fg(s.color)).name(Cow::Owned(s.name.clone())))
-        .collect();
-    tg.draw(f, area, data);
+    let empty = VecDeque::new();
+    for si in order {
+        let s = &series[si];
+        let col = columns(&hist.times, s.data.unwrap_or(&empty), now, window, dcols);
+        let mut cell_bits: Vec<u8> = vec![0; pw * ph];
+        match kind {
+            GKind::Filled => {
+                for (c, v) in col.iter().enumerate() {
+                    let Some(v) = v else { continue };
+                    let lv = level(*v, ymax, levels);
+                    let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
+                    for d in 0..lv {
+                        let (row_b, k) = (d / 4, d % 4);
+                        cell_bits[(ph - 1 - row_b) * pw + c / 2] |= bits[k];
+                    }
+                }
+            }
+            GKind::Lines => {
+                let mut prev: Option<usize> = None;
+                for (c, v) in col.iter().enumerate() {
+                    let Some(v) = v else {
+                        prev = None;
+                        continue;
+                    };
+                    let r = ((v.max(0.0) / ymax * (levels - 1) as f32).round() as usize).min(levels - 1);
+                    let (lo, hi) = match prev {
+                        Some(pr) if pr < r => (pr + 1, r),
+                        Some(pr) if pr > r => (r, pr - 1),
+                        _ => (r, r),
+                    };
+                    let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
+                    for d in lo..=hi {
+                        cell_bits[(ph - 1 - d / 4) * pw + c / 2] |= bits[d % 4];
+                    }
+                    prev = Some(r);
+                }
+            }
+        }
+        for (i, b) in cell_bits.iter().enumerate() {
+            if *b == 0 {
+                continue;
+            }
+            let row_from_bottom = ph - 1 - i / pw;
+            let color = if !p.online {
+                p.dim
+            } else if kind == GKind::Filled {
+                scale(s.color, 0.5 + 0.5 * row_from_bottom as f32 / (ph.max(2) - 1) as f32)
+            } else {
+                s.color
+            };
+            let g = &mut grid[i];
+            g.0 |= b;
+            g.1 = color;
+            g.2 = s.bold;
+        }
+    }
+    for (i, (bits, color, bold)) in grid.iter().enumerate() {
+        if *bits == 0 {
+            continue;
+        }
+        let (x, y) = (plot.x + (i % pw) as u16, plot.y + (i / pw) as u16);
+        if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+            cell.set_char(char::from_u32(0x2800 + *bits as u32).unwrap_or(' ')).set_fg(*color);
+            if *bold {
+                cell.modifier.insert(Modifier::BOLD);
+            }
+        }
+    }
+    // legend
+    if lw > 0 {
+        let lx = plot.x + plot.width + 2;
+        for (k, s) in series.iter().enumerate() {
+            if k >= inner.height as usize {
+                break;
+            }
+            let y = inner.y + k as u16;
+            let c = if p.online { s.color } else { p.dim };
+            let mut name_st = Style::default().fg(p.soft);
+            let mut val_st = Style::default().fg(c);
+            if s.bold {
+                name_st = Style::default().fg(c).add_modifier(Modifier::BOLD);
+                val_st = val_st.add_modifier(Modifier::BOLD);
+            }
+            buf.set_stringn(lx, y, "━", 1, Style::default().fg(c));
+            let (nx, _) = buf.set_stringn(lx + 2, y, &s.name, (lw - 2) as usize, name_st);
+            buf.set_stringn(nx + 1, y, &s.val, (lx + lw).saturating_sub(nx + 1) as usize, val_st);
+        }
+    }
 }
 
 const PALETTE2: [Color; 6] = [VIOLET, AMBER, ORANGE, Color::Rgb(0x7f, 0xd8, 0xff), Color::Rgb(0xa0, 0xa0, 0xa0), PINK];
 
-fn pct_labels() -> Vec<Cow<'static, str>> {
-    vec!["0%".into(), "50%".into(), "100%".into()]
+/// n distinct bright colours around the hue wheel (per-core lines).
+fn wheel(i: usize, n: usize) -> Color {
+    let h = (i as f32 / n.max(1) as f32) * 6.0;
+    let x = 1.0 - ((h % 2.0) - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    // pastel: mix with white
+    let f = |c: f32| ((0.35 + 0.65 * c) * 255.0) as u8;
+    Color::Rgb(f(r), f(g), f(b))
+}
+
+fn pct_fmt(v: f32) -> String {
+    format!("{v:.0}%")
+}
+
+fn max_of(d: Option<&VecDeque<f32>>) -> f32 {
+    d.map_or(0.0, |d| d.iter().copied().fold(0.0, f32::max))
 }
 
 fn popup_area(full: Rect) -> Rect {
@@ -720,7 +1028,13 @@ fn popup_area(full: Rect) -> Rect {
     Rect::new(full.x + (full.width - w) / 2, full.y + (full.height - h) / 2, w.max(20).min(full.width), h.max(8).min(full.height))
 }
 
-pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
+/// Split off `bottom_h` rows at the bottom.
+fn split(area: Rect, bottom_h: u16) -> (Rect, Rect) {
+    let gh = area.height.saturating_sub(bottom_h);
+    (Rect::new(area.x, area.y, area.width, gh), Rect::new(area.x, area.y + gh, area.width, area.height - gh))
+}
+
+pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32) {
     let area = popup_area(f.area());
     f.render_widget(Clear, area);
     let mi = match t {
@@ -729,39 +1043,41 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
     let m = &ms[mi];
     let p = pal(m);
     let Some(s) = &m.snap else { return };
-    let times: Vec<Instant> = m.hist.times.iter().copied().collect();
-    let n = times.len();
+    let h = &m.hist;
     let name = &m.cfg.name;
-    // split: graph on top, details below
-    let detail_h = |want: u16| want.min(area.height / 2);
+    let detail_h = |want: u16| want.min(area.height / 3);
     match t {
         Target::Cpu(_) => {
-            let cores = s.cpu.cores.len() as u16;
-            let cols = if area.width >= 100 { 3 } else if area.width >= 60 { 2 } else { 1 };
-            let dh = detail_h(cores.div_ceil(cols) + 2);
-            let (ga, da) = split(area, dh);
-            let mut series = vec![Series { name: "total".into(), data: chunked(m.hist.get("cpu"), n), color: p.main }];
-            if m.hist.get("cpu.temp").is_some() {
-                series.push(Series { name: "temp °C".into(), data: chunked(m.hist.get("cpu.temp"), n), color: AMBER });
-            }
-            let title = format!(" {name} CPU · {} · {} cores ", s.cpu.name, cores);
-            graph(f, ga, title, &times, &series, 100.5, &pct_labels(), p);
-            let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint)).title_top(Line::styled(" per core ", Style::default().fg(p.dim)));
-            let inner = b.inner(da);
-            f.render_widget(b, da);
-            let buf = f.buffer_mut();
-            let cw = inner.width / cols;
+            let n = s.cpu.cores.len();
+            let has_temp = h.get("cpu.temp").is_some();
+            let th = if has_temp { (area.height / 4).clamp(5, 10).min(area.height / 2) } else { 0 };
+            let (ga, ta) = split(area, th);
+            let mut series = vec![GSeries { name: "total".into(), data: h.get("cpu"), color: p.main, bold: true, val: fmt::pct(s.cpu.tot) }];
             for (i, c) in s.cpu.cores.iter().enumerate() {
-                let (col, row) = (i as u16 / cores.div_ceil(cols), i as u16 % cores.div_ceil(cols));
-                if row >= inner.height {
-                    continue;
-                }
-                let r = Rect::new(inner.x + col * cw, inner.y + row, cw.saturating_sub(1), 1);
-                let mut parts = vec![main_val(fmt::pct(*c), p)];
-                if let Some(mz) = s.cpu.mhz.get(i) {
-                    parts.push(extra(fmt::mhz(*mz), p));
-                }
-                strip_line(buf, r, &format!("c{i}"), m.hist.get(&format!("core{i}")), 100.0, vec![Parts(parts)], p, false, 0);
+                let mhz = s.cpu.mhz.get(i).map(|m| format!(" {:.1}G", *m as f32 / 1000.0)).unwrap_or_default();
+                series.push(GSeries {
+                    name: format!("c{i:<2}"),
+                    data: h.get(&format!("core{i}")),
+                    color: wheel(i, n),
+                    bold: false,
+                    val: format!("{:>3.0}%{mhz}", c),
+                });
+            }
+            let mut title = format!(" {name} CPU · {} · {n} threads", s.cpu.name);
+            let mhz = avg_mhz(s);
+            if mhz > 0 {
+                title.push_str(&format!(" · {} avg", fmt::mhz(mhz)));
+            }
+            if let Some(w) = s.cpu.pw {
+                title.push_str(&format!(" · {w:.0}W"));
+            }
+            title.push_str(&format!(" · load {:.1} {:.1} {:.1} ", s.load[0], s.load[1], s.load[2]));
+            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Lines, p);
+            if has_temp {
+                let tmax = max_of(h.get("cpu.temp")).max(100.0);
+                let tv = s.cpu.temp.map_or("--".into(), |t| format!("{t:.0}°C"));
+                let ts = [GSeries { name: "temp".into(), data: h.get("cpu.temp"), color: AMBER, bold: false, val: tv }];
+                tgraph(f.buffer_mut(), ta, " CPU temperature ".into(), h, &ts, tmax, &|v| format!("{v:.0}°C"), window, GKind::Filled, p);
             }
         }
         Target::Gpu(_, gi) => {
@@ -772,17 +1088,36 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
                 u.sort_by(|a, b| k(b).total_cmp(&k(a)));
                 u
             };
-            let dh = detail_h(4 + users.len().min(12) as u16 + 1);
-            let (ga, da) = split(area, dh);
-            let mut series = vec![Series { name: "use".into(), data: chunked(m.hist.get(&format!("gpu{gi}")), n), color: p.main }];
-            for (k, (e, _)) in g.eng.iter().enumerate() {
-                series.push(Series { name: e.clone(), data: chunked(m.hist.get(&format!("gpu{gi}.{e}")), n), color: PALETTE2[k % PALETTE2.len()] });
-            }
-            if m.hist.get(&format!("gpu{gi}.vram")).is_some() {
-                series.push(Series { name: "mem".into(), data: chunked(m.hist.get(&format!("gpu{gi}.vram")), n), color: Color::Rgb(0xa0, 0xa0, 0xa0) });
+            let dh = detail_h(4 + users.len().min(10) as u16 + 1);
+            let (gall, da) = split(area, dh);
+            let vh = gall.height * 2 / 5;
+            let (ga, va) = split(gall, vh);
+            // load + engines (filled)
+            let mut series = vec![GSeries { name: "load".into(), data: h.get(&format!("gpu{gi}")), color: p.main, bold: true, val: g.use_.map_or("--".into(), fmt::pct) }];
+            for (k, (e, v)) in g.eng.iter().enumerate() {
+                series.push(GSeries { name: e.clone(), data: h.get(&format!("gpu{gi}.{e}")), color: PALETTE2[k % PALETTE2.len()], bold: false, val: fmt::pct(*v) });
             }
             let title = format!(" {name} {} · {} · {} ", g.kind, g.name, g.pci);
-            graph(f, ga, title, &times, &series, 100.5, &pct_labels(), p);
+            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Filled, p);
+            // VRAM (own graph)
+            if let (Some(u), Some(tot)) = (g.vram_used, g.vram_total) {
+                let mut vs = vec![GSeries {
+                    name: "VRAM".into(),
+                    data: h.get(&format!("gpu{gi}.vram")),
+                    color: p.main,
+                    bold: true,
+                    val: format!("{} {}/{}", fmt::pct(pct(u, tot)), fmt::kib(u), fmt::kib(tot)),
+                }];
+                if let (Some(gu), Some(gt)) = (g.gtt_used, g.gtt_total) {
+                    vs.push(GSeries { name: "GTT".into(), data: h.get(&format!("gpu{gi}.gtt")), color: VIOLET, bold: false, val: format!("{} {}/{}", fmt::pct(pct(gu, gt)), fmt::kib(gu), fmt::kib(gt)) });
+                }
+                tgraph(f.buffer_mut(), va, " VRAM ".into(), h, &vs, 100.0, &pct_fmt, window, GKind::Filled, p);
+            } else if let Some(u) = g.sys_used {
+                let key = format!("gpu{gi}.vram_kib");
+                let ymax = (max_of(h.get(&key)) * 1.25).max(64.0 * 1024.0);
+                let vs = [GSeries { name: "client mem".into(), data: h.get(&key), color: p.main, bold: true, val: format!("{} (shared RAM)", fmt::kib(u)) }];
+                tgraph(f.buffer_mut(), va, " VRAM · client memory in shared RAM ".into(), h, &vs, ymax, &|v| fmt::kib(v as u64), window, GKind::Filled, p);
+            }
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint)).title_top(Line::styled(" details · GPU clients (DRM fdinfo) ", Style::default().fg(p.dim)));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -840,16 +1175,18 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
             let items = mem_items(s, p);
             let dh = detail_h(items.len() as u16 + 2);
             let (ga, da) = split(area, dh);
-            let series: Vec<Series> = items
+            let series: Vec<GSeries<'_>> = items
                 .iter()
                 .enumerate()
-                .map(|(k, it)| Series {
+                .map(|(k, it)| GSeries {
                     name: it.label.clone(),
-                    data: chunked(m.hist.get(&it.key), n),
+                    data: h.get(&it.key),
                     color: if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] },
+                    bold: k == 0,
+                    val: it.parts.0.first().map(|x| x.0.clone()).unwrap_or_default(),
                 })
                 .collect();
-            graph(f, ga, format!(" {name} memory (% of each pool; zram/zswap = % of RAM) "), &times, &series, 100.5, &pct_labels(), p);
+            tgraph(f.buffer_mut(), ga, format!(" {name} memory (% of each pool; zram = stored / disksize, zswap = % of RAM) "), h, &series, 100.0, &pct_fmt, window, GKind::Filled, p);
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -858,20 +1195,25 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
                 if k as u16 >= inner.height {
                     break;
                 }
-                strip_line(buf, Rect::new(inner.x, inner.y + k as u16, inner.width, 1), &it.label, m.hist.get(&it.key), it.max, vec![it.parts], p, false, 0);
+                viz_line(buf, Rect::new(inner.x, inner.y + k as u16, inner.width, 1), &it.label, Viz::Bar(it.frac), vec![it.parts], p, false, 0);
             }
         }
         Target::NetDisk(_) => {
-            let keys = [("net ↓", "net.rx"), ("net ↑", "net.tx"), ("disk r", "disk.rd"), ("disk w", "disk.wr")];
-            let maxv = keys.iter().filter_map(|(_, k)| m.hist.get(k)).flat_map(|d| d.iter().copied()).fold(1.0f32, f32::max) as f64 * 1.1;
-            let (ga, da) = split(area, detail_h(3 + s.disk.mounts.len() as u16));
-            let series: Vec<Series> = keys
+            let keys = [("net ↓", "net.rx", s.net.rx), ("net ↑", "net.tx", s.net.tx), ("disk r", "disk.rd", s.disk.rd), ("disk w", "disk.wr", s.disk.wr)];
+            let maxv = keys.iter().map(|(_, k, _)| max_of(h.get(k))).fold(1.0f32, f32::max) * 1.1;
+            let (ga, da) = split(area, detail_h(3));
+            let series: Vec<GSeries<'_>> = keys
                 .iter()
                 .enumerate()
-                .map(|(k, (lbl, key))| Series { name: lbl.to_string(), data: chunked(m.hist.get(key), n), color: if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] } })
+                .map(|(k, (lbl, key, now))| GSeries {
+                    name: lbl.to_string(),
+                    data: h.get(key),
+                    color: if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] },
+                    bold: k == 0,
+                    val: format!("{}/s", fmt::rate(*now)),
+                })
                 .collect();
-            let labels: Vec<Cow<'_, str>> = vec!["0".into(), fmt::rate((maxv / 2.0) as u64).into(), format!("{}/s", fmt::rate(maxv as u64)).into()];
-            graph(f, ga, format!(" {name} network + disks "), &times, &series, maxv, &labels, p);
+            tgraph(f.buffer_mut(), ga, format!(" {name} network + disks "), h, &series, maxv, &|v| format!("{}/s", fmt::rate(v as u64)), window, GKind::Filled, p);
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -893,11 +1235,6 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target) {
     }
 }
 
-fn split(area: Rect, bottom_h: u16) -> (Rect, Rect) {
-    let gh = area.height.saturating_sub(bottom_h);
-    (Rect::new(area.x, area.y, area.width, gh), Rect::new(area.x, area.y + gh, area.width, area.height - gh))
-}
-
 // ---------------------------------------------------------------------------
 
 pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
@@ -905,17 +1242,24 @@ pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
     ui.hits.clear();
     let n = ms.len().max(1) as u16;
     // Side by side when wide, or when stacking would leave too few process rows.
-    let stacked_need: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 1)).sum();
+    let stacked_need: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 1, full.width)).sum();
     let wide = n > 1 && (full.width >= 100 || (full.width >= 72 && full.height < stacked_need + 14));
     if wide {
         // columns: the first machine (big) gets 3 parts, the others 2
         let total_w = 3 + 2 * (n - 1);
-        let mut x = full.x;
-        let rows2: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 2)).max().unwrap_or(4);
+        let mut widths = Vec::with_capacity(ms.len());
+        let mut used = 0;
+        for i in 0..ms.len() {
+            let w = if i + 1 == ms.len() { full.width - used } else { full.width * if i == 0 { 3 } else { 2 } / total_w };
+            widths.push(w);
+            used += w;
+        }
+        let rows2: u16 = ms.iter().zip(&widths).map(|(m, w)| group_rows(m.snap.as_ref(), 2, *w)).max().unwrap_or(4);
         let sh = if full.height >= rows2 + 12 { 2 } else { 1 };
-        let top_h = ms.iter().map(|m| group_rows(m.snap.as_ref(), sh)).max().unwrap_or(4).min(full.height);
+        let top_h = ms.iter().zip(&widths).map(|(m, w)| group_rows(m.snap.as_ref(), sh, *w)).max().unwrap_or(4).min(full.height);
+        let mut x = full.x;
         for (i, m) in ms.iter().enumerate() {
-            let w = if i + 1 == ms.len() { full.x + full.width - x } else { full.width * if i == 0 { 3 } else { 2 } / total_w };
+            let w = widths[i];
             let col = Rect::new(x, full.y, w, full.height);
             let top = Rect::new(col.x, col.y, col.width, top_h);
             draw_group(f, top, i, m, sh, ui);
@@ -927,11 +1271,11 @@ pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
         }
     } else {
         // stacked: all groups, then process panels (first machine gets 2/3 of the rest)
-        let need2: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 2)).sum();
+        let need2: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 2, full.width)).sum();
         let sh = if full.height >= need2 + 16 { 2 } else { 1 };
         let mut y = full.y;
         for (i, m) in ms.iter().enumerate() {
-            let h = group_rows(m.snap.as_ref(), sh).min((full.y + full.height).saturating_sub(y));
+            let h = group_rows(m.snap.as_ref(), sh, full.width).min((full.y + full.height).saturating_sub(y));
             if h == 0 {
                 break;
             }
@@ -954,6 +1298,6 @@ pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
         }
     }
     if let Some(t) = ui.expanded.clone() {
-        draw_expanded(f, ms, &t);
+        draw_expanded(f, ms, &t, ui.window());
     }
 }
