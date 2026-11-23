@@ -1,7 +1,7 @@
 //! Per-machine state and history rings.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use netmon_proto::Snapshot;
 use ratatui::style::Color;
@@ -60,6 +60,8 @@ pub struct Machine {
     pub last_seen_wall: Option<SystemTime>,
     pub err: Option<String>,
     pub hist: History,
+    /// Collector time (`t`, ms) of the newest sample in `hist` (dedups a backlog after a reconnect).
+    pub last_t: u64,
 }
 
 pub fn pct(used: u64, total: u64) -> f32 {
@@ -68,7 +70,7 @@ pub fn pct(used: u64, total: u64) -> f32 {
 
 impl Machine {
     pub fn new(cfg: MachineCfg) -> Self {
-        Self { cfg, snap: None, last_seen: None, last_seen_wall: None, err: None, hist: History::default() }
+        Self { cfg, snap: None, last_seen: None, last_seen_wall: None, err: None, hist: History::default(), last_t: 0 }
     }
 
     /// Fresh = a snapshot within the last 3.5 s.
@@ -76,8 +78,8 @@ impl Machine {
         self.last_seen.is_some_and(|t| t.elapsed().as_secs_f32() < 3.5)
     }
 
-    pub fn ingest(&mut self, s: Snapshot) {
-        let now = Instant::now();
+    /// History values of one snapshot (all in the units the graphs use).
+    fn row(s: &Snapshot) -> Vec<(String, f32)> {
         let mut row: Vec<(String, f32)> = Vec::with_capacity(32 + s.cpu.cores.len());
         row.push(("cpu".into(), s.cpu.tot));
         for (i, c) in s.cpu.cores.iter().enumerate() {
@@ -93,7 +95,9 @@ impl Machine {
             row.push(("mem.swap".into(), pct(m.swap_used, m.swap_total)));
         }
         if let Some(z) = &m.zram {
-            row.push(("mem.zram".into(), pct(z.used, m.total)));
+            // fill of the zram device: data stored / disksize
+            row.push(("mem.zram".into(), pct(z.orig, z.size)));
+            row.push(("mem.zram.used".into(), z.used as f32));
         }
         if let Some((pool, _)) = m.zswap {
             row.push(("mem.zswap".into(), pct(pool, m.total)));
@@ -108,6 +112,9 @@ impl Machine {
             } else if let Some(u) = g.sys_used {
                 row.push((format!("gpu{i}.vram"), pct(u, m.total)));
             }
+            if let Some(u) = g.vram_used.or(g.sys_used) {
+                row.push((format!("gpu{i}.vram_kib"), u as f32));
+            }
             if let (Some(u), Some(t)) = (g.gtt_used, g.gtt_total) {
                 row.push((format!("gpu{i}.gtt"), pct(u, t)));
             }
@@ -116,7 +123,37 @@ impl Machine {
         row.push(("net.tx".into(), s.net.tx as f32));
         row.push(("disk.rd".into(), s.disk.rd as f32));
         row.push(("disk.wr".into(), s.disk.wr as f32));
-        self.hist.push(now, row);
+        row
+    }
+
+    /// Fill the rings from a collector backlog (oldest first). `live_t` is the
+    /// collector time of the live snapshot that followed it, which is "now".
+    pub fn ingest_backlog(&mut self, snaps: Vec<Snapshot>, live_t: u64) {
+        let now = Instant::now();
+        for s in snaps {
+            if s.t <= self.last_t {
+                continue;
+            }
+            let age = Duration::from_millis(live_t.saturating_sub(s.t));
+            let at = now.checked_sub(age).unwrap_or(now);
+            if self.hist.times.back().is_some_and(|b| *b >= at) {
+                continue;
+            }
+            self.hist.push(at, Self::row(&s));
+            self.last_t = s.t;
+        }
+    }
+
+    pub fn ingest(&mut self, s: Snapshot) {
+        let now = Instant::now();
+        if s.t + 60_000 < self.last_t {
+            self.last_t = 0; // the collector's clock went back
+        }
+        // the first live line after a backlog repeats its newest sample
+        if s.t == 0 || s.t > self.last_t {
+            self.hist.push(now, Self::row(&s));
+            self.last_t = s.t;
+        }
         self.last_seen = Some(now);
         self.last_seen_wall = Some(SystemTime::now());
         self.err = None;

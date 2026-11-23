@@ -5,7 +5,8 @@
 //!
 //! Usage: netmon [--machine NAME=HOST:PORT[=#RRGGBB]]...
 //! Default machines: comrade (teal) and comintern (laser red).
-//! Keys / mouse: click a strip (or Tab + Enter) to open its graph; click / Esc closes; q quits.
+//! Keys / mouse: click a block (or Tab + Enter) to open its big graphs; +/- zoom the
+//! graph window (30 s .. 10 min); click / Esc closes; q quits.
 
 mod client;
 mod draw;
@@ -101,6 +102,7 @@ pub fn main() -> anyhow::Result<()> {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     client::Msg::Snap(i, s) => ms[i].ingest(*s),
+                    client::Msg::Backlog(i, v, t) => ms[i].ingest_backlog(v, t),
                     client::Msg::Down(i, e) => ms[i].err = Some(e),
                 }
                 dirty = true;
@@ -114,6 +116,8 @@ pub fn main() -> anyhow::Result<()> {
                 match read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
                         KeyCode::Char('q') => return Ok(()),
+                        KeyCode::Char('+') | KeyCode::Char('=') => ui.zoom(true),
+                        KeyCode::Char('-') | KeyCode::Char('_') => ui.zoom(false),
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                         KeyCode::Esc => {
                             if ui.expanded.take().is_none() {

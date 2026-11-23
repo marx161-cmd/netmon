@@ -10,6 +10,9 @@ use netmon_proto::Snapshot;
 
 pub enum Msg {
     Snap(usize, Box<Snapshot>),
+    /// The collector's history backlog (oldest first) and the `t` of the first live
+    /// snapshot after it: ages are taken against that, so clock skew does not matter.
+    Backlog(usize, Vec<Snapshot>, u64),
     Down(usize, String),
 }
 
@@ -40,14 +43,20 @@ fn run_once(idx: usize, addr: &str, tx: &Sender<Msg>) -> String {
     };
     // The collector pushes about once per second; 6 s of silence = dead link.
     let _ = s.set_read_timeout(Some(Duration::from_secs(6)));
-    let mut r = BufReader::new(s);
+    let mut r = BufReader::with_capacity(256 * 1024, s);
     let mut line = String::new();
+    // backlog lines (bl: true) are held until the first live line arrives
+    let mut backlog: Vec<Snapshot> = Vec::new();
     loop {
         line.clear();
         match r.read_line(&mut line) {
             Ok(0) => return "collector closed the connection".into(),
             Ok(_) => match serde_json::from_str::<Snapshot>(&line) {
+                Ok(snap) if snap.bl => backlog.push(snap),
                 Ok(snap) => {
+                    if !backlog.is_empty() && tx.send(Msg::Backlog(idx, std::mem::take(&mut backlog), snap.t)).is_err() {
+                        return String::new();
+                    }
                     if tx.send(Msg::Snap(idx, Box::new(snap))).is_err() {
                         return String::new();
                     }
