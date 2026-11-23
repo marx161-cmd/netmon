@@ -105,3 +105,26 @@ Known rough edges (v1):
 - History is the viewer's own (10 min ring, starts empty on viewer restart).
 - No config file yet; machines / colours via `--machine`, defaults compiled in.
 - Pixel: not in v1 (see Open).
+
+## v2 LAYOUT (user, 2026-11-23 ~12:10) -- SETTLED, build this
+User: "it's a bit hard to find what's what" -> ONE BLOCK PER DEVICE inside each machine group, in this order:
+1. CPU: the total history strip (value, GHz, temp, load) + PER-CORE mini history strips IN THE MAIN VIEW (a grid,
+   e.g. 4 per row on comrade's 12 threads, 3 per row on the Dell's 6; each "cN <strip> NN"), not only in the popup.
+2. dGPU block, titled with the GPU name ("╌ dGPU · RX 9060 XT ╌╌╌"): row "load" (history strip + %, MHz, temp, W,
+   VCN) and row "VRAM" directly under it.
+3. iGPU block the same way ("╌ iGPU · Radeon 760M ╌"; the Dell: "UHD 630" with VID / VE / BLT, its "VRAM" row = client
+   memory in shared RAM).
+4. memory block: RAM, zram, zswap (if any), swap.
+5. the net / disk line.
+MEMORY-TYPE ROWS (RAM, VRAM of every GPU, zram, zswap, swap) are NOT history strips any more: they are HORIZONTAL FILL
+BARS, left to right, empty = 0 %, full = 100 % (RAM used / total; VRAM used / total; zram used / its disksize; swap
+used / total), with the same value text after the bar. Load / CPU rows stay history strips.
+
+BIG GRAPHS (popups), bottom style:
+- CPU: one coloured LINE per core + a LEGEND with each core's live value; the total drawn bold; temperature in its
+  OWN small graph underneath (never on the % scale).
+- GPU: load + each engine (VCN / JPEG; Intel VID / VE / BLT) as lines; VRAM as its own graph below.
+- Everything except the per-core CPU graph: FILLED (btop style, area under the line), the per-core graph: lines.
+- Zoom with + / - over the whole history window (10 min).
+- HISTORY SURVIVES VIEWER RESTARTS: each collector keeps the last 10 min of its own snapshots in memory and sends
+  them as a backlog right after a client connects (then the live stream); the viewer fills its rings from it.
