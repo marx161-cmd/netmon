@@ -16,4 +16,8 @@ fi
 ssh -p 8022 "$phone" 'mkdir -p ~/.local/bin'
 scp -q -P 8022 target/aarch64-linux-android/release/netmon-collector "$phone:.local/bin/netmon-collector.new"
 ssh -p 8022 "$phone" 'cd ~/.local/bin && chmod 755 netmon-collector.new && mv -f netmon-collector.new netmon-collector && sudo -n ./netmon-collector --once | head -c 120; echo'
+# the phone's own `netmon` command: opens the shared session on comrade
+ssh -p 8022 "$phone" 'mkdir -p ~/bin'
+scp -q -P 8022 deploy/bin/netmon-phone "$phone:bin/netmon.new"
+ssh -p 8022 "$phone" 'cd ~/bin && chmod 755 netmon.new && mv -f netmon.new netmon'
 echo "deployed. open the pixel panel in netmon (key 3 or click its line)"

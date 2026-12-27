@@ -381,3 +381,6 @@ terminals added up (two were running when this was built).
   yet in Ghostty and Termux side by side.
 - Way back: `install -m 755 ~/.local/bin/netmon-viewer ~/.local/bin/netmon`.
 - The Dell is unchanged (its old `netmon-session`/`netmon-loop` on the default tmux server, old binary).
+- Phone (2026-12-27): Termux `~/bin/netmon` (repo `deploy/bin/netmon-phone`, installed by `deploy-pixel.sh`) runs
+  `ssh -t comrade@comrade ~/.local/bin/netmon`, so `netmon` on the phone opens the same session. Checked by
+  running it on the phone through ssh: joined/created the session, `q` ended it. Not seen by the owner in Termux.

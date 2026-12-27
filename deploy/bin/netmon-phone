@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# DESC: netmon on the phone: opens the one shared netmon session on comrade over ssh (installed as ~/bin/netmon)
+# TAGS: netmon monitor comrade ssh
+# ARGS: passed to netmon on comrade (they only count if this start creates the session)
+# Closing Termux only leaves the session; q ends netmon for every terminal.
+args=""
+for a in "$@"; do args="$args $(printf '%q' "$a")"; done
+exec ssh -t comrade@comrade "\$HOME/.local/bin/netmon$args"
