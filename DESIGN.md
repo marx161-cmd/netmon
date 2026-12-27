@@ -451,3 +451,12 @@ sensors line (the wire format is unchanged for it: `sens` is optional).
   power graph (stalled work where the machine measures no power), a temperature graph, and a table of every
   reading by group. Idle throttles are only counted. `Target::Sens`.
 - Cost: about 3.8 kB more per live Pixel sample, 1.6 kB per comrade sample.
+
+## The window keeps itself open (2026-12-27 night)
+
+Owner: "so it automatically restores it and keeps it on that workspace". The netmon window is now the user
+service `netmon-window.service` (`deploy/units/`, Restart=always, 2 s): i3 starts it at login
+(`exec systemctl --user restart netmon-window.service`), the `for_window` rule puts it on workspace 2, and a
+closed or crashed window is back within seconds (tested by ending the viewer). `~/bin/netmon-window` stays for
+starting one by hand. Outside this repo: `~/bin/i3-reserve-workspaces` moves any other new window that opens on
+workspace 1 or 2 to the next workspace of that screen.

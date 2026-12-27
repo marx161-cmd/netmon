@@ -1,0 +1,11 @@
+[Unit]
+Description=netmon window (Ghostty on workspace 2), started again whenever it closes
+# started by i3 (exec in ~/.config/i3/config) once the display is up
+# a display that is gone must not make it spin: 5 tries in a minute, then it waits for the next i3 start
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/env ghostty --title=netmon --window-decoration=none --gtk-titlebar=false --confirm-close-surface=false --background=000000 -e %h/.local/bin/netmon --graphics kitty
+Restart=always
+RestartSec=2

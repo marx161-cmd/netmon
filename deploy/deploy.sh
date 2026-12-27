@@ -29,6 +29,7 @@ systemctl --user enable netmon-collector.service >/dev/null
 systemctl --user restart netmon-collector.service
 # the Pixel's shared feed: every viewer reads the phone through it (one collector on the phone for all)
 install -m 644 deploy/units/netmon-pixel-relay.service "$HOME/.config/systemd/user/netmon-pixel-relay.service"
+install -m 644 deploy/units/netmon-window.service "$HOME/.config/systemd/user/netmon-window.service"
 systemctl --user daemon-reload
 systemctl --user enable netmon-pixel-relay.service >/dev/null
 systemctl --user restart netmon-pixel-relay.service
