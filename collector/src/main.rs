@@ -15,6 +15,7 @@
 //! and the homelab btop patches (~/builds/btop-homelab, Apache-2.0).
 
 mod relay;
+mod sens;
 mod cpu;
 mod gpu_amd;
 mod gpu_intel;
@@ -193,6 +194,7 @@ fn main() {
     let mut cpu_energy = cpu_energy;
     let mut gpus = find_gpus(&cpu_model);
     let mut pixel = pixel::Pixel::probe();
+    let mut sensors = sens::Sensors::new(cfg!(target_os = "android"));
     let mut procs = procs::ProcCollector::new();
     for (i, g) in gpus.iter().enumerate() {
         let pci = match g {
@@ -263,8 +265,18 @@ fn main() {
                 }
             });
         }
+        let sens_now = sensors.sample();
         if let Some(p) = pixel.as_mut() {
-            glist.extend(p.sample());
+            let mut pg = p.sample();
+            // the Pixel's GPU and NPU: power from their supply rails, GPU memory from the driver's own count
+            for g in &mut pg {
+                let rail = if g.kind == "NPU" { "NPU" } else { "GPU" };
+                g.pw = sens_now.iter().find(|s| s.g == "pw" && s.n == rail).map(|s| s.v);
+                if g.kind == "GPU" {
+                    g.sys_used = util::read_string("/proc/meminfo").and_then(|t| sens::meminfo_gpu_kb(&t));
+                }
+            }
+            glist.extend(pg);
         }
         let t3 = cpu_now();
         let (net, disk) = nd.sample();
@@ -311,14 +323,13 @@ fn main() {
             self_cpu,
             self_rss,
             bat: pixel::read_battery(),
+            sens: sens_now,
             bl: false,
         };
         let mut line = serde_json::to_string(&snap).unwrap_or_default();
         line.push('\n');
         // the backlog copy: same sample without the process list (~1 KB instead of ~10)
-        let mut snap = snap;
-        snap.procs = Vec::new();
-        snap.bl = true;
+        let snap = snap.history_copy();
         let mut bl_line = serde_json::to_string(&snap).unwrap_or_default();
         bl_line.push('\n');
         if once {

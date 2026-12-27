@@ -157,6 +157,11 @@ impl Machine {
                 row.push((format!("gpu{i}.gtt"), pct(u, t)));
             }
         }
+        for x in &s.sens {
+            if matches!(x.g.as_str(), "pw" | "psi" | "t" | "fan") {
+                row.push((sens_key(&x.g, &x.n), x.v));
+            }
+        }
         row.push(("net.rx".into(), s.net.rx as f32));
         row.push(("net.tx".into(), s.net.tx as f32));
         row.push(("disk.rd".into(), s.disk.rd as f32));
@@ -197,6 +202,11 @@ impl Machine {
         self.err = None;
         self.snap = Some(s);
     }
+}
+
+/// History series of a sensor reading.
+pub fn sens_key(group: &str, name: &str) -> String {
+    format!("s.{group}.{name}")
 }
 
 #[cfg(test)]

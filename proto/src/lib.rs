@@ -41,6 +41,10 @@ pub struct Snapshot {
     /// Battery, on machines that have one (omitted elsewhere, so their lines stay as they were).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bat: Option<Bat>,
+    /// Further readings the machine offers (power rails, temperatures, throttling, fans, pressure): shown
+    /// in the sensors view, each one also kept as a history series.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sens: Vec<Sens>,
     /// Part of the history backlog sent on connect (not a live sample).
     #[serde(default, skip_serializing_if = "is_false")]
     pub bl: bool,
@@ -48,6 +52,27 @@ pub struct Snapshot {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+impl Snapshot {
+    /// The copy kept as history: no process list, and of the sensors only the groups that are graphed.
+    pub fn history_copy(mut self) -> Self {
+        self.procs = Vec::new();
+        self.sens.retain(|x| matches!(x.g.as_str(), "pw" | "psi" | "t" | "fan"));
+        self.bl = true;
+        self
+    }
+}
+
+/// One sensor reading. `g` groups them: "pw" power (W), "t" temperature (°C), "thr" throttling (% of the
+/// deepest step), "fan" (rpm), "psi" pressure (% of time stalled, 10 s average), "misc".
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Sens {
+    pub g: String,
+    pub n: String,
+    pub v: f32,
+    /// Unit as shown: "W", "°C", "%", "rpm", ...
+    pub u: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]

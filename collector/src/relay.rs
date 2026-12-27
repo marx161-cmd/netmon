@@ -35,13 +35,12 @@ pub struct Feed {
 impl Feed {
     /// One line from the command (without its line end). `keep`: how many history lines are kept.
     pub fn take(&mut self, line: &str, keep: usize) {
-        let Ok(mut snap) = serde_json::from_str::<netmon_proto::Snapshot>(line) else { return };
+        let Ok(snap) = serde_json::from_str::<netmon_proto::Snapshot>(line) else { return };
         if !snap.bl {
             self.seq += 1;
             self.line = Arc::new(format!("{line}\n"));
             // the history copy: same sample without the process list, marked as backlog
-            snap.procs = Vec::new();
-            snap.bl = true;
+            let snap = snap.history_copy();
             self.backlog.push_back(Arc::new(format!("{}\n", serde_json::to_string(&snap).unwrap_or_default())));
         } else {
             self.backlog.push_back(Arc::new(format!("{line}\n")));

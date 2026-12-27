@@ -424,3 +424,30 @@ and let them read the same collector; the Pixel can run its own viewer.
   replaced (measured: 5 black frames in 5 s at 30 fps). Every frame, text and images, is now written inside
   one synchronized update (mode 2026); 20 s recorded afterwards, no black frame. Termux never showed it.
 - `--top-rows N` leaves the first N rows empty (also under a big graph and dialogs).
+
+## More telemetry: the sensors line and the sensors view (built 2026-12-27 night, NOT committed yet)
+
+Owner 2026-12-27: "could we grab more like telemetry data"; the Pixel's GPU block was "super bare"; the Dell
+is "the least interesting". So: Pixel and comrade; the Dell's collector was left as it is and shows no
+sensors line (the wire format is unchanged for it: `sens` is optional).
+
+- Wire: `Snapshot.sens: Vec<Sens { g, n, v, u }>`. Groups: `pw` power (W), `psi` stalled work (% of the
+  last 10 s, from /proc/pressure), `t` temperature, `thr` throttling (% of the deepest step), `fan`, `misc`.
+  History copies (`Snapshot::history_copy`) keep only pw, psi, t and fan, the groups that are graphed.
+- Collector `collector/src/sens.rs`, read-only /sys and /proc. Power and pressure every sample, the rest
+  every 5th sample.
+  - Pixel: watts per consumer from the 32 supply-rail energy counters
+    (`/sys/bus/iio/devices/iio:device*/energy_value`), rails of one consumer added up under a plain name.
+    `VSYS_PWR_VBATT` is the whole phone (measured: it tracks battery current x voltage) and is sent first
+    as "whole phone"; LDO rails are "regulators". Thermal zones and cooling devices under plain names,
+    battery cycles / capacity left / voltage, display brightness.
+  - The Pixel's GPU and NPU blocks now carry their rail's watts; the GPU also its memory (`Gpu:` of
+    /proc/meminfo, shown as shared RAM).
+  - comrade: every hwmon temperature and fan; for the AMD GPUs memory-controller load, PCIe link, voltages
+    and the power limit. These are the files amd-smi reads; `amd-smi metric` itself aborts on this box
+    (rocm_smi assertion, 2026-12-27), so it is not called. CPU package power (RAPL) is root-only, not read.
+- Viewer: one sensors line at the foot of a machine's panel (power and its two biggest consumers, what is
+  throttled, the hottest sensor, stalled work of 1 % and more, fans); click it for the sensors view: a
+  power graph (stalled work where the machine measures no power), a temperature graph, and a table of every
+  reading by group. Idle throttles are only counted. `Target::Sens`.
+- Cost: about 3.8 kB more per live Pixel sample, 1.6 kB per comrade sample.

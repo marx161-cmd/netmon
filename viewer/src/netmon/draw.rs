@@ -29,6 +29,8 @@ pub enum Target {
     Mem(usize),
     NetDisk(usize),
     Procs(usize),
+    /// The sensors line: power, pressure, temperatures, throttling, fans.
+    Sens(usize),
     /// A machine's title: folds the machine to one line, or opens it again.
     Fold(usize),
 }
@@ -36,7 +38,7 @@ pub enum Target {
 impl Target {
     pub fn machine(&self) -> usize {
         match self {
-            Target::Cpu(m) | Target::Gpu(m, _) | Target::Mem(m) | Target::NetDisk(m) | Target::Procs(m) | Target::Fold(m) => *m,
+            Target::Cpu(m) | Target::Gpu(m, _) | Target::Mem(m) | Target::NetDisk(m) | Target::Procs(m) | Target::Sens(m) | Target::Fold(m) => *m,
         }
     }
 }
@@ -591,6 +593,56 @@ fn netdisk_parts(s: &Snapshot, p: Pal) -> Parts {
     Parts(v)
 }
 
+fn watts(w: f32) -> String {
+    if w >= 10.0 { format!("{w:.0}W") } else { format!("{w:.1}W") }
+}
+
+/// A sensor value as the sensors view shows it.
+fn sens_val(x: &netmon_proto::Sens) -> String {
+    match x.u.as_str() {
+        "W" | "V" => format!("{:.2} {}", x.v, x.u),
+        "°C" => format!("{:.1} °C", x.v),
+        "" => format!("{:.0}", x.v),
+        u => format!("{:.0} {u}", x.v),
+    }
+}
+
+/// The sensors line of a machine: power, stalled work, the hottest sensor, what is throttled, fans.
+fn sens_parts(s: &Snapshot, p: Pal) -> Parts {
+    let of = |g: &'static str| s.sens.iter().filter(move |x| x.g == g);
+    let label = |t: &str| (format!(" {t}"), Style::default().fg(p.dim));
+    let mut v = Vec::new();
+    let mut pw = of("pw");
+    if let Some(first) = pw.next() {
+        v.push(label("power"));
+        v.push(main_val(watts(first.v), p));
+        for x in pw.filter(|x| x.n != "regulators").take(2) {
+            v.push(extra(format!("{} {}", x.n, watts(x.v)), p));
+        }
+    }
+    let thr: Vec<_> = of("thr").filter(|x| x.v > 0.0).collect();
+    if !thr.is_empty() {
+        v.push((" throttled".into(), Style::default().fg(AMBER)));
+        v.extend(thr.into_iter().map(|x| (format!("{} {:.0}%", x.n, x.v), Style::default().fg(AMBER))));
+    }
+    if let Some(x) = of("t").max_by(|a, b| a.v.total_cmp(&b.v)) {
+        v.push(label("hottest"));
+        v.push(hot(x.v, 85.0, format!("{} {:.0}°C", x.n, x.v), p));
+    }
+    let stalled: Vec<_> = of("psi").filter(|x| x.v >= 1.0 && !x.n.contains('(')).collect();
+    if !stalled.is_empty() {
+        v.push(label("stalled"));
+        v.extend(stalled.into_iter().map(|x| hot(x.v, 50.0, format!("{} {:.0}%", x.n, x.v), p)));
+    }
+    for x in of("fan") {
+        v.push(label("fan"));
+        v.push(extra(format!("{:.0} rpm", x.v), p));
+    }
+    Parts(v)
+}
+
+const SENS_GROUPS: [(&str, &str); 6] = [("pw", "power"), ("psi", "stalled"), ("t", "temperatures"), ("thr", "throttling"), ("fan", "fans"), ("misc", "other")];
+
 /// Minimum width of one per-core cell ("c11 <strip> 100").
 const CORE_CELL_MIN: usize = 22;
 
@@ -615,7 +667,7 @@ fn group_rows(s: Option<&Snapshot>, sh: u16, w: u16) -> u16 {
     let mem = 1 + s.mem.zram.is_some() as u16 + s.mem.zswap.is_some() as u16 + (s.mem.swap_total > 0) as u16;
     let gpus: u16 = s.gpus.iter().map(|g| 1 + sh + (g.vram_total.is_some() || g.sys_used.is_some()) as u16).sum();
     // borders + CPU strip + core grid + GPU blocks + "memory" divider + mem bars + divider + net/disk line
-    2 + sh + core_rows(s.cpu.cores.len(), w.saturating_sub(2)) + gpus + 1 + mem + 1 + 1
+    2 + sh + core_rows(s.cpu.cores.len(), w.saturating_sub(2)) + gpus + 1 + mem + 1 + 1 + !s.sens.is_empty() as u16
 }
 
 fn title_line(m: &Machine, p: Pal, focused: bool) -> (Line<'static>, Line<'static>) {
@@ -893,6 +945,16 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
         parts.draw(buf, x, y, w);
         if !st.is_empty() {
             buf.set_style(Rect::new(x, y, 4, 1), Style::default().add_modifier(st));
+        }
+        hits.push((Rect::new(x, y, w, 1), t));
+        y += 1;
+    }
+    // 6. sensors
+    if y < bottom && !s.sens.is_empty() {
+        let t = Target::Sens(mi);
+        sens_parts(s, p).fit(w as usize).draw(buf, x, y, w);
+        if focus.as_ref() == Some(&t) {
+            buf.set_style(Rect::new(x, y, 6, 1), Style::default().add_modifier(Modifier::REVERSED));
         }
         hits.push((Rect::new(x, y, w, 1), t));
     }
@@ -1723,6 +1785,106 @@ pub fn draw_expanded(f: &mut Frame<'_>, screen: Rect, ms: &[Machine], t: &Target
             f.render_widget(b, da);
             let buf = f.buffer_mut();
             netdisk_parts(s, p).fit(inner.width as usize).draw(buf, inner.x, inner.y, inner.width);
+        }
+        Target::Sens(_) => {
+            use super::model::sens_key;
+            let of = |g: &'static str| s.sens.iter().filter(move |x| x.g == g);
+            // the table: every reading, a head per group, flowing through as many columns as fit
+            let mut lines: Vec<(String, String, Style)> = Vec::new();
+            for (g, title) in SENS_GROUPS {
+                if of(g).next().is_none() {
+                    continue;
+                }
+                if !lines.is_empty() {
+                    lines.push((String::new(), String::new(), Style::default()));
+                }
+                lines.push((title.to_string(), String::new(), Style::default().fg(p.main).add_modifier(Modifier::BOLD)));
+                // what is not throttled is only counted
+                let idle = if g == "thr" { of(g).filter(|x| x.v <= 0.0).count() } else { 0 };
+                for x in of(g).filter(|x| g != "thr" || x.v > 0.0) {
+                    let st = match g {
+                        "t" => hot(x.v, 85.0, String::new(), p).1,
+                        "thr" if x.v > 0.0 => Style::default().fg(AMBER),
+                        "psi" => hot(x.v, 50.0, String::new(), p).1,
+                        _ => Style::default().fg(p.text),
+                    };
+                    lines.push((x.n.clone(), sens_val(x), st));
+                }
+                if idle > 0 {
+                    let all = idle == of(g).count();
+                    lines.push((if all { format!("nothing throttled ({idle} watched)") } else { format!("{idle} more at 0 %") }, " ".into(), Style::default().fg(p.dim)));
+                }
+            }
+            const COL_W: u16 = 30;
+            let cols = (area.width.saturating_sub(2) / COL_W).max(1);
+            let need = (lines.len() as u16).div_ceil(cols);
+            let (upper, da) = split(area, (need + 2).min(area.height * 3 / 5));
+            // the graphs: power where the machine measures it, else stalled work; beside it the temperatures
+            let top_of = |g: &'static str, n: usize| {
+                let mut v: Vec<&netmon_proto::Sens> = of(g).filter(|x| !x.n.contains('(') && x.n != "regulators").collect();
+                // by the highest value in the history, so the choice and the colours do not jump every second
+                let first = v.first().map(|x| x.n.clone());
+                v.sort_by(|a, b| (Some(&b.n) == first.as_ref() && g == "pw").cmp(&(Some(&a.n) == first.as_ref() && g == "pw")).then(max_of(h.get(&sens_key(g, &b.n))).total_cmp(&max_of(h.get(&sens_key(g, &a.n))))));
+                v.truncate(n);
+                v
+            };
+            let keys = |g: &'static str, n: usize| top_of(g, n).into_iter().map(|x| (x, sens_key(g, &x.n))).collect::<Vec<_>>();
+            let series = |ks: &'_ [(&netmon_proto::Sens, String)], val: &dyn Fn(f32) -> String| -> Vec<(String, String, Color, bool, String)> {
+                ks.iter().enumerate().map(|(k, (x, key))| (x.n.clone(), key.clone(), if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] }, k == 0, val(x.v))).collect()
+            };
+            let has_pw = of("pw").next().is_some();
+            let (g1, title1) = if has_pw { ("pw", format!(" {name} power (W) ")) } else { ("psi", format!(" {name} stalled work (% of time) ")) };
+            let k1 = keys(g1, 6);
+            let k2 = keys("t", 6);
+            let (a1, a2) = if k2.is_empty() || k1.is_empty() {
+                (upper, Rect::default())
+            } else if upper.width >= 120 {
+                let half = upper.width / 2;
+                (Rect::new(upper.x, upper.y, half, upper.height), Rect::new(upper.x + half, upper.y, upper.width - half, upper.height))
+            } else {
+                let half = upper.height / 2;
+                (Rect::new(upper.x, upper.y, upper.width, half), Rect::new(upper.x, upper.y + half, upper.width, upper.height - half))
+            };
+            let hint1 = zoom_hint(window, auto, a1.width >= 100);
+            let mut graph = |buf: &mut Buffer, a: Rect, title: String, right: String, ks: &[(&netmon_proto::Sens, String)], val: &dyn Fn(f32) -> String, fixed: f32, key: u64| {
+                let rows = series(ks, val);
+                let gs: Vec<GSeries<'_>> = rows.iter().map(|(n, key, c, bold, v)| GSeries { name: n.clone(), data: h.get(key), color: *c, bold: *bold, val: v.clone(), heat: false }).collect();
+                let ymax = if fixed > 0.0 { fixed } else { rows.iter().map(|r| max_of(h.get(&r.1))).fold(0.1f32, f32::max) * 1.1 };
+                tgraph(buf, a, title, right, h, &gs, ymax, val, window, 0, p, gfx, key);
+            };
+            if !k1.is_empty() {
+                if has_pw {
+                    graph(f.buffer_mut(), a1, title1, hint1.clone(), &k1, &|v| format!("{v:.1}W"), 0.0, gkey(7));
+                } else {
+                    graph(f.buffer_mut(), a1, title1, hint1.clone(), &k1, &pct_fmt, 100.0, gkey(7));
+                }
+            }
+            if !k2.is_empty() {
+                let (a, right) = if k1.is_empty() { (a1, hint1) } else { (a2, wl.clone()) };
+                graph(f.buffer_mut(), a, format!(" {name} temperatures "), right, &k2, &|v| format!("{v:.0}°C"), 100.0, gkey(8));
+            }
+            let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
+            let inner = b.inner(da);
+            f.render_widget(b, da);
+            let buf = f.buffer_mut();
+            let per_col = inner.height.max(1) as usize;
+            let cw = inner.width / cols;
+            let shown = (per_col * cols as usize).min(lines.len());
+            for (k, (n, v, st)) in lines.iter().take(shown).enumerate() {
+                let (cx, cy) = (inner.x + (k / per_col) as u16 * cw, inner.y + (k % per_col) as u16);
+                let w = cw.saturating_sub(2) as usize;
+                if v.is_empty() {
+                    buf.set_stringn(cx, cy, n, w, *st);
+                } else {
+                    let vw = fmt::width(v);
+                    buf.set_stringn(cx, cy, fmt::trunc(n, w.saturating_sub(vw + 1)), w, Style::default().fg(p.dim));
+                    buf.set_stringn(cx + (w.saturating_sub(vw)) as u16, cy, v, vw, *st);
+                }
+            }
+            if shown < lines.len() && inner.height > 0 {
+                let more = format!(" … {} more: make the window taller ", lines.len() - shown);
+                buf.set_stringn(da.x + 2, da.y + da.height - 1, more, da.width.saturating_sub(4) as usize, Style::default().fg(p.dim));
+            }
         }
         Target::Fold(_) => {}
         Target::Procs(_) => {
@@ -2594,6 +2756,94 @@ mod tests {
 
     fn on_demand(name: &str) -> Machine {
         Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 1.0, ssh: None, home_check: None, on_demand: Some("cmd".into()) })
+    }
+
+    fn sens(g: &str, n: &str, v: f32, u: &str) -> netmon_proto::Sens {
+        netmon_proto::Sens { g: g.into(), n: n.into(), v, u: u.into() }
+    }
+    fn with_sensors(name: &str) -> Machine {
+        let mut m = machine(name, 3);
+        let mut s = snap();
+        s.t = 9_000;
+        s.sens = vec![
+            sens("pw", "whole phone", 2.31, "W"),
+            sens("pw", "regulators", 0.9, "W"),
+            sens("pw", "display", 0.84, "W"),
+            sens("pw", "CPU big", 0.4, "W"),
+            sens("pw", "modem", 0.05, "W"),
+            sens("psi", "CPU", 12.7, "%"),
+            sens("psi", "disk", 0.2, "%"),
+            sens("t", "CPU mid", 47.0, "°C"),
+            sens("t", "battery", 33.2, "°C"),
+            sens("thr", "GPU clock", 0.0, "%"),
+            sens("thr", "charging", 25.0, "%"),
+            sens("fan", "dGPU fan", 626.0, "rpm"),
+            sens("misc", "battery cycles", 557.0, ""),
+        ];
+        m.ingest(s);
+        m
+    }
+
+    #[test]
+    fn the_sensors_line_sums_up_power_stalls_heat_and_throttling() {
+        let ms = [with_sensors("a")];
+        let mut ui = Ui::default();
+        let (buf, _) = view(&ms, &mut ui, 160, 50);
+        let t = text(&buf);
+        let (_, line) = row_with(&t, "power");
+        assert!(line.contains("2.3W") && line.contains("display 0.8W"), "{line}");
+        assert!(!line.contains("regulators"), "not a consumer anyone looks for: {line}");
+        assert!(line.find("throttled") < line.find("stalled"), "what is throttled survives a narrow panel: {line}");
+        assert!(line.contains("stalled") && line.contains("CPU 13%"), "{line}");
+        assert!(!line.contains("disk 0%"), "a pressure under 1 % is not worth a word: {line}");
+        assert!(line.contains("CPU mid 47°C"), "the hottest sensor: {line}");
+        assert!(line.contains("throttled") && line.contains("charging 25%") && !line.contains("GPU clock"), "{line}");
+        assert!(line.contains("626 rpm"), "{line}");
+        assert!(ui.hits.iter().any(|(_, t)| *t == Target::Sens(0)), "the line opens the sensors view");
+    }
+
+    #[test]
+    fn a_machine_without_sensors_has_no_sensors_line() {
+        let ms = [machine("a", 3)];
+        let mut ui = Ui::default();
+        let (buf, _) = view(&ms, &mut ui, 160, 50);
+        assert!(!text(&buf).contains("stalled"));
+        assert!(!ui.hits.iter().any(|(_, t)| matches!(t, Target::Sens(_))));
+    }
+
+    #[test]
+    fn the_sensors_view_graphs_power_and_lists_every_reading_by_group() {
+        let ms = [with_sensors("a")];
+        let mut ui = Ui::default();
+        ui.expanded = Some(Target::Sens(0));
+        let (buf, _) = view(&ms, &mut ui, 160, 50);
+        let t = text(&buf);
+        assert!(t.contains("a power (W)"), "{t}");
+        assert!(t.contains("a temperatures"), "{t}");
+        for needle in ["power", "stalled", "temperatures", "throttling", "fans", "other", "whole phone", "modem", "0.05 W", "CPU mid", "47.0 °C", "charging", "25 %", "1 more at 0 %", "626 rpm", "battery cycles", "557"] {
+            assert!(t.contains(needle), "missing {needle:?} in\n{t}");
+        }
+        assert!(!t.contains("GPU clock"), "what is not throttled is only counted");
+        assert!(!t.contains("━ regulators"), "regulators are not graphed");
+        // two columns at phone width
+        let (buf, _) = view(&ms, &mut ui, 64, 60);
+        let t = text(&buf);
+        let (_, line) = row_with(&t, "whole phone");
+        assert!(line.contains("W") && line.matches("  ").count() > 0 && fmt::width(line.trim_matches('│').trim_end()) > 34, "a second column beside it: {line}");
+    }
+
+    #[test]
+    fn the_sensors_view_graphs_pressure_where_there_is_no_power() {
+        let mut m = machine("a", 3);
+        let mut s = snap();
+        s.t = 9_000;
+        s.sens = vec![sens("psi", "CPU", 12.7, "%"), sens("t", "NVMe", 55.0, "°C")];
+        m.ingest(s);
+        let mut ui = Ui::default();
+        ui.expanded = Some(Target::Sens(0));
+        let (buf, _) = view(&[m], &mut ui, 160, 50);
+        let t = text(&buf);
+        assert!(t.contains("a stalled work (% of time)") && !t.contains("power (W)"), "{t}");
     }
 
     #[test]
