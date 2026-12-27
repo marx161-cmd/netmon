@@ -7,7 +7,7 @@
 //! Missing / unsupported values are `null` (Option::None) or an empty list.
 //!
 //! History backlog (v2): right after a client connects, the collector first sends
-//! its last ~10 min of snapshots, oldest first, each with `"bl":true` and an empty
+//! its last hour of snapshots, oldest first, each with `"bl":true` and an empty
 //! `procs` list, then the live stream (lines without `bl`). Readers that do not
 //! know `bl` just see older snapshots first; the field is omitted on live lines,
 //! so a live line is byte-for-byte the v1 format.

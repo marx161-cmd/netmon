@@ -40,12 +40,12 @@ enum GpuDev {
 struct Shared {
     seq: u64,
     line: Arc<String>,
-    /// History backlog: the last ~10 min of samples (procs stripped, `bl: true`), oldest first.
+    /// History backlog: the last hour of samples (procs stripped, `bl: true`), oldest first.
     backlog: std::collections::VecDeque<Arc<String>>,
 }
 
 /// Backlog length in time; the sample count follows from the interval.
-const BACKLOG_SECS: u64 = 600;
+const BACKLOG_SECS: u64 = 3600;
 
 fn find_gpus(cpu_model: &str) -> Vec<GpuDev> {
     let mut out = Vec::new();

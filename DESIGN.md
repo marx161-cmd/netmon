@@ -310,3 +310,26 @@ service and no open port:
   Termux's own processes, not root's or other apps'.
 - **Deploy**: `deploy/deploy-pixel.sh` cross-builds on comrade (`aarch64-linux-android`, NDK clang) and copies
   the binary to Termux `~/.local/bin/netmon-collector`. Way back: delete that file.
+
+### Big graphs, one hour of history, growing window (built 2026-12-27, after the owner's look at v3)
+
+- **History is one hour** (was 10 min): collector `BACKLOG_SECS` = 3600 (~1.3 KB a sample without the process
+  list = ~5 MB per collector, sent once on connect), viewer `HIST` = 3600. More would be cheap if thinned
+  (e.g. 24 h at one sample per 10 s is ~10 MB); not built.
+- **The window grows by itself** (`auto_window`): 1 min while a machine has under 3 min of history, 5 min until
+  8 min are in, then 10 min and it stays there. `+` / `-` choose a window by hand (30 s, 1, 2, 5, 10, 30, 60 min)
+  and stop the following; `a` goes back to automatic. The top right of a big graph says which ("10m auto").
+- **Big graphs** (`tgraph`, `raster::bands`): per series a clear line of the average (smoothed over 1 s in the
+  one-minute window up to 5 s from 10 min on, nearer samples count more) over a faint band from the lowest to
+  the highest sample, so the peaks stay visible. Only the first series has a soft area under it; the others
+  are lines on top (VCN over GPU load, GTT over VRAM). Percent and temperature use the load colours by
+  height, like the small graphs. Grid lines at 25 / 50 / 75 %. The legend is a line under the title, the
+  graph takes the full width, and the popup takes the whole screen (nothing of the main view at the edges).
+- **CPU**: total on top, then one row per core (`core_heat`, `raster::heat_rows`): time left to right, brighter
+  and hotter = busier; text mode draws the same with block characters. Replaces the twelve overlaid lines.
+  The three parts share the left column, so their time axes line up.
+- 405 unit tests. `dump_big_graphs` (ignored test) writes the pictures for real samples to look at:
+  `NETMON_DUMP=<dir with in.ndjson> cargo +1.98.1 test -p bottom --no-default-features --lib dump_big_graphs -- --ignored`.
+- Checked 2026-12-27: pictures rendered from comrade's real samples and looked at; headless tmux run in text
+  mode (CPU popup, zoom keys); `deploy.sh` run, both collectors restarted. Not checked: the owner's eyes in
+  Ghostty / Termux.

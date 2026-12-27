@@ -4,7 +4,7 @@ One system monitor for a whole Tailscale network.
 
 - `collector/` — small Rust daemon per machine: CPU, memory, network, disks, temperatures, processes, AMD GPU
   incl. the video engines (gpu_metrics), Intel GPU per engine (i915 PMU) and **per-process GPU use** (DRM fdinfo).
-  Serves NDJSON over TCP (~1 Hz) and keeps a 10-minute backlog it sends on connect.
+  Serves NDJSON over TCP (~1 Hz) and keeps a one-hour backlog it sends on connect.
 - `proto/` — the shared wire format.
 - `viewer/` — a patched [bottom](https://github.com/ClementTsang/bottom) 0.14.1: one block per machine, memory as
   fill bars, big history graphs, zoom; a machine that drops out greys out and reconnects.

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 use netmon_proto::Snapshot;
 use ratatui::style::Color;
 
-/// Samples kept per series (~10 min at 1 Hz).
-pub const HIST: usize = 600;
+/// One hour at one sample a second.
+pub const HIST: usize = 3600;
 
 pub struct MachineCfg {
     pub name: String,
@@ -61,6 +61,14 @@ impl History {
     /// Samples ever pushed (the absolute number of the next one).
     pub fn total(&self) -> u64 {
         self.popped + self.times.len() as u64
+    }
+
+    /// Seconds from the oldest to the newest sample held.
+    pub fn span(&self) -> f32 {
+        match (self.times.front(), self.times.back()) {
+            (Some(a), Some(b)) => b.saturating_duration_since(*a).as_secs_f32(),
+            _ => 0.0,
+        }
     }
 
     pub fn get(&self, k: &str) -> Option<&VecDeque<f32>> {
@@ -213,5 +221,17 @@ mod tests {
         m.reset();
         assert!(m.snap.is_none() && m.last_seen.is_none() && m.err.is_none() && !m.online());
         assert_eq!(m.hist.times.len(), 0, "history starts again when the panel is opened again");
+    }
+
+    #[test]
+    fn history_keeps_an_hour() {
+        assert_eq!(HIST, 3600);
+        let mut h = History::default();
+        let t0 = Instant::now();
+        assert_eq!(h.span(), 0.0);
+        for i in 0..90u64 {
+            h.push(t0 + Duration::from_secs(i), vec![("cpu".into(), 1.0)]);
+        }
+        assert!((h.span() - 89.0).abs() < 0.01, "{}", h.span());
     }
 }

@@ -182,6 +182,97 @@ pub fn plot(w: usize, h: usize, series: &[Series], guide: bool) -> Vec<u8> {
     img
 }
 
+/// One series of a big graph, already reduced to the picture's pixel columns.
+pub struct Band {
+    /// Per pixel column (0 = left): (lowest, average, highest) as 0..=1; None where nothing was measured.
+    pub cols: Vec<Option<(f32, f32, f32)>>,
+    pub paint: Paint,
+    /// Soft area under the average (the main series).
+    pub fill: bool,
+    pub bold: bool,
+}
+
+/// Big graph: faint grid lines at each quarter across the full width, then per series a faint band from the
+/// lowest to the highest value and a clear line for the average. Later series are lines on top; nothing is
+/// hidden by a fill. RGBA like `plot`.
+pub fn bands(w: usize, h: usize, series: &[Band]) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut img = vec![0u8; w * h * 4];
+    let hf = h as f32;
+    // curve height in pixels above the bottom edge (as in `plot`)
+    let hp_of = |v: f32| 1.0 + v.clamp(0.0, 1.0) * (hf - 2.0);
+    for (q, a) in [(0.25, 0.07), (0.5, 0.11), (0.75, 0.07)] {
+        let y = ((hf - hp_of(q)) as usize).min(h - 1);
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            over(&mut img[o..o + 4], (255.0, 255.0, 255.0), a);
+        }
+    }
+    for s in series {
+        let n = s.cols.len().min(w);
+        for x in 0..n {
+            let Some((lo, mean, hi)) = s.cols[x] else { continue };
+            let (hp_lo, hp_mean, hp_hi) = (hp_of(lo), hp_of(mean), hp_of(hi));
+            // the line joins the neighbouring columns' averages
+            let left = if x > 0 { s.cols[x - 1].map(|c| hp_of(c.1)) } else { None }.unwrap_or(hp_mean);
+            let right = if x + 1 < n { s.cols[x + 1].map(|c| hp_of(c.1)) } else { None }.unwrap_or(hp_mean);
+            let t = if s.bold { 2.6 } else { 1.6 };
+            let l_lo = hp_mean.min((hp_mean + left) / 2.0).min((hp_mean + right) / 2.0) - t / 2.0;
+            let l_hi = hp_mean.max((hp_mean + left) / 2.0).max((hp_mean + right) / 2.0) + t / 2.0;
+            for y in 0..h {
+                let up = (h - y) as f32; // top edge of this pixel above the bottom
+                let o = (y * w + x) * 4;
+                let c = s.paint.at(up / hf);
+                let (r, g, b) = (c.0 as f32, c.1 as f32, c.2 as f32);
+                if s.fill {
+                    let cov = (hp_mean - (up - 1.0)).clamp(0.0, 1.0);
+                    over(&mut img[o..o + 4], (r * 0.8, g * 0.8, b * 0.8), cov * (0.10 + 0.26 * up / hf));
+                }
+                let cov = (hp_hi.min(up) - (hp_lo - 0.5).max(up - 1.0)).clamp(0.0, 1.0);
+                if hi > lo {
+                    over(&mut img[o..o + 4], (r, g, b), cov * if s.fill { 0.24 } else { 0.13 });
+                }
+                let cov = (l_hi.min(up) - l_lo.max(up - 1.0)).clamp(0.0, 1.0);
+                over(&mut img[o..o + 4], (r, g, b), cov);
+            }
+        }
+    }
+    img
+}
+
+/// One thin row per entry (cores): time left to right, the load as colour and brightness. Rows are separated
+/// by a dark gap. Values 0..=1; None = nothing measured (transparent). RGBA like `plot`.
+pub fn heat_rows(w: usize, h: usize, rows: &[Vec<Option<f32>>], sat: f32) -> Vec<u8> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut img = vec![0u8; w * h * 4];
+    if rows.is_empty() {
+        return img;
+    }
+    let rh = h as f32 / rows.len() as f32;
+    let gap = if rh >= 6.0 { 2 } else { 1 };
+    for (ri, row) in rows.iter().enumerate() {
+        let y0 = (ri as f32 * rh).round() as usize;
+        let y1 = (((ri + 1) as f32 * rh).round() as usize).min(h);
+        let y1 = if y1 > y0 + gap { y1 - gap } else { y1 };
+        for (x, v) in row.iter().take(w).enumerate() {
+            let Some(v) = v else { continue };
+            let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+            let c = heat(v, sat);
+            // idle is a dim trace, full load is solid
+            let a = ((0.10 + 0.90 * v.powf(0.7)) * 255.0).round() as u8;
+            for y in y0..y1 {
+                let o = (y * w + x) * 4;
+                img[o..o + 4].copy_from_slice(&[c.0, c.1, c.2, a]);
+            }
+        }
+    }
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +409,80 @@ mod tests {
         assert_eq!(px(&bar(100, 20, 5.0, (10, 200, 30), (90, 90, 90)), 100, 99, 10)[1], 200, "clamped to full");
         assert_eq!(px(&bar(100, 20, f32::NAN, (10, 200, 30), (90, 90, 90)), 100, 50, 10)[1], 90);
         assert!(bar(0, 20, 0.5, (1, 1, 1), (2, 2, 2)).is_empty());
+    }
+
+    // --- big graphs: average line over a min-max band, grid lines, heat rows ---
+
+    fn band(lo: f32, mean: f32, hi: f32, fill: bool) -> Band {
+        Band { cols: vec![Some((lo, mean, hi)); 40], paint: Paint::Flat((100, 200, 40)), fill, bold: true }
+    }
+    /// Row of the value `v` in an image `h` high.
+    fn row_of(v: f32, h: usize) -> usize {
+        (h as f32 - (1.0 + v * (h as f32 - 2.0))) as usize
+    }
+    #[test]
+    fn band_average_is_a_strong_line_and_the_range_is_faint() {
+        let img = bands(40, 100, &[band(0.2, 0.5, 0.8, false)]);
+        assert_eq!(img.len(), 40 * 100 * 4);
+        let line = px(&img, 40, 20, row_of(0.5, 100));
+        assert!(line[3] >= 200, "average line: {line:?}");
+        let inside = px(&img, 40, 20, row_of(0.7, 100));
+        assert!(inside[3] > 20 && inside[3] < 130, "inside the range, faint: {inside:?}");
+        assert_eq!(px(&img, 40, 20, row_of(0.9, 100))[3], 0, "above the maximum");
+        assert_eq!(px(&img, 40, 20, row_of(0.1, 100))[3], 0, "below the minimum, no fill");
+    }
+    #[test]
+    fn band_fill_reaches_down_to_the_bottom() {
+        let img = bands(40, 100, &[band(0.4, 0.5, 0.6, true)]);
+        assert!(px(&img, 40, 20, 97)[3] > 0);
+        assert_eq!(px(&img, 40, 20, row_of(0.9, 100))[3], 0);
+    }
+    #[test]
+    fn band_columns_without_data_stay_empty() {
+        let mut b = band(0.2, 0.52, 0.8, true);
+        for c in b.cols.iter_mut().take(20) {
+            *c = None;
+        }
+        let img = bands(40, 100, &[b]);
+        // (the row at 50 % holds a grid line, so look just beside it)
+        assert_eq!(px(&img, 40, 5, row_of(0.52, 100))[3], 0);
+        assert_eq!(px(&img, 40, 5, 97)[3], 0);
+        assert!(px(&img, 40, 30, row_of(0.52, 100))[3] >= 200);
+    }
+    #[test]
+    fn bands_have_grid_lines_at_each_quarter_across_the_full_width() {
+        let img = bands(40, 101, &[]);
+        for q in [0.25, 0.5, 0.75] {
+            let y = row_of(q, 101);
+            assert!(px(&img, 40, 0, y)[3] > 0 && px(&img, 40, 39, y)[3] > 0, "quarter {q}");
+            assert!(px(&img, 40, 20, y)[3] < 60, "faint");
+        }
+        assert_eq!(px(&img, 40, 20, row_of(0.6, 101))[3], 0);
+        assert!(bands(0, 10, &[]).is_empty());
+    }
+    #[test]
+    fn a_later_band_does_not_hide_the_first() {
+        let a = band(0.5, 0.5, 0.5, true);
+        let b = Band { paint: Paint::Flat((0, 0, 255)), fill: false, bold: false, ..band(0.2, 0.2, 0.2, false) };
+        let img = bands(40, 100, &[a, b]);
+        let first = px(&img, 40, 20, row_of(0.5, 100));
+        assert!(first[1] > first[2], "the first line is still its own colour: {first:?}");
+        let second = px(&img, 40, 20, row_of(0.2, 100));
+        assert!(second[2] > second[1], "the second is a line on top: {second:?}");
+    }
+    #[test]
+    fn heat_rows_are_brighter_where_the_load_is_higher() {
+        let rows = vec![vec![Some(0.05); 40], vec![Some(0.95); 40], vec![None; 40]];
+        let img = heat_rows(40, 60, &rows, 1.0);
+        assert_eq!(img.len(), 40 * 60 * 4);
+        let (calm, busy, none) = (px(&img, 40, 20, 10), px(&img, 40, 20, 30), px(&img, 40, 20, 50));
+        assert!(busy[3] > calm[3], "{calm:?} {busy:?}");
+        assert!(calm[3] > 0, "an idle core still shows");
+        assert!(busy[0] > busy[1], "full load is hot: {busy:?}");
+        assert_eq!(none[3], 0);
+        // a dark gap separates the rows
+        assert_eq!(px(&img, 40, 20, 19)[3], 0);
+        assert!(heat_rows(40, 0, &rows, 1.0).is_empty());
+        assert!(heat_rows(40, 60, &[], 1.0).iter().all(|b| *b == 0));
     }
 }

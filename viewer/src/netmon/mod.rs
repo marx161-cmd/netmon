@@ -365,6 +365,7 @@ pub fn main() -> anyhow::Result<()> {
                         KeyCode::Char('q') => return Ok(()),
                         KeyCode::Char('+') | KeyCode::Char('=') => ui.zoom(true),
                         KeyCode::Char('-') | KeyCode::Char('_') => ui.zoom(false),
+                        KeyCode::Char('a') => ui.auto_zoom(),
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
                         KeyCode::Esc => {
                             if ui.expanded.take().is_none() {

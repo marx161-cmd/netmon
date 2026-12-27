@@ -41,8 +41,21 @@ impl Target {
     }
 }
 
-/// Graph windows for +/- zoom, seconds (the history ring is 10 min).
-pub const WINDOWS: [f32; 5] = [30.0, 60.0, 120.0, 300.0, 600.0];
+/// Graph windows for +/- zoom, seconds (the history ring is one hour).
+pub const WINDOWS: [f32; 7] = [30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+
+/// The window a big graph picks by itself from how much history (`span_s` seconds) its machine has: one
+/// minute while it collects, 5 min once 3 min are in, 10 min once 8 min are in. It stays at 10 min; the
+/// longer windows are for + and -.
+pub fn auto_window(span_s: f32) -> f32 {
+    if span_s < 180.0 {
+        60.0
+    } else if span_s < 480.0 {
+        300.0
+    } else {
+        600.0
+    }
+}
 
 #[derive(Default)]
 pub struct Ui {
@@ -50,8 +63,10 @@ pub struct Ui {
     /// Keyboard focus (Tab cycles through the clickable targets).
     pub focus: Option<Target>,
     pub hits: Vec<(Rect, Target)>,
-    /// Zoom steps in from the full 10 min window (0 = 10 min).
-    pub zoom_in: usize,
+    /// The window chosen with + / - (index into WINDOWS); None = automatic (`auto_window`).
+    pub zoom: Option<usize>,
+    /// The window the open big graph was last drawn with (+ and - step from it).
+    pub shown_window: f32,
     /// Pixel graphs (text mode by default: braille).
     pub gfx: Gfx,
     /// Keep the per-core strips braille even with pixel graphs on (over ssh: they are most of the traffic).
@@ -103,16 +118,30 @@ impl Ui {
         self.hits.iter().find(|(r, _)| r.contains(Position::new(x, y))).map(|(_, t)| t.clone())
     }
 
-    pub fn window(&self) -> f32 {
-        WINDOWS[WINDOWS.len() - 1 - self.zoom_in.min(WINDOWS.len() - 1)]
+    pub fn is_auto(&self) -> bool {
+        self.zoom.is_none()
     }
 
-    pub fn zoom(&mut self, inward: bool) {
-        if inward {
-            self.zoom_in = (self.zoom_in + 1).min(WINDOWS.len() - 1);
-        } else {
-            self.zoom_in = self.zoom_in.saturating_sub(1);
+    /// The window for a machine with `span_s` seconds of history.
+    pub fn window_for(&self, span_s: f32) -> f32 {
+        match self.zoom {
+            Some(i) => WINDOWS[i.min(WINDOWS.len() - 1)],
+            None => auto_window(span_s),
         }
+    }
+
+    /// + (inward) or -: one step from the window on screen; the window stops following the history.
+    pub fn zoom(&mut self, inward: bool) {
+        let cur = self.zoom.unwrap_or_else(|| {
+            let shown = if self.shown_window > 0.0 { self.shown_window } else { 600.0 };
+            WINDOWS.iter().position(|w| *w >= shown).unwrap_or(WINDOWS.len() - 1)
+        });
+        self.zoom = Some(if inward { cur.saturating_sub(1) } else { (cur + 1).min(WINDOWS.len() - 1) });
+    }
+
+    /// Back to the window that grows with the history.
+    pub fn auto_zoom(&mut self) {
+        self.zoom = None;
     }
 }
 
@@ -1090,12 +1119,80 @@ struct GSeries<'a> {
     bold: bool,
     /// Live value shown in the legend.
     val: String,
+    /// Colour it by height with the load scale (percent and temperature), like the small graphs.
+    heat: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum GKind {
     Filled,
     Lines,
+}
+
+/// A big graph's series reduced to `w_px` pixel columns over the window (now = right edge): per column the
+/// lowest and highest sample and the average of the samples within `smooth_s` seconds around it, as 0..=1 of
+/// `ymax`. One-second noise becomes a readable line while the peaks stay visible as the range. None where
+/// nothing was measured; the newest sample is held up to "now" while it is fresh.
+fn band_cols(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window: f32, ymax: f32, w_px: usize, smooth_s: f32) -> Vec<Option<(f32, f32, f32)>> {
+    let mut out = vec![None; w_px];
+    let n = times.len().min(data.len());
+    if w_px == 0 || n == 0 || window <= 0.0 {
+        return out;
+    }
+    let (ot, od) = (times.len() - n, data.len() - n);
+    let ages: Vec<f32> = (0..n).map(|i| now.saturating_duration_since(times[ot + i]).as_secs_f32()).collect();
+    let val = |i: usize| if ymax > 0.0 { (data[od + i] / ymax).clamp(0.0, 1.0) } else { 0.0 };
+    let colw = window / w_px as f32;
+    // the range: at least a good half second each way, so one-second samples leave no holes between them
+    let half = (smooth_s / 2.0).max(colw / 2.0).max(0.6);
+    // the average: nearer samples count more, which joins the samples with a line instead of steps
+    let reach = smooth_s.max(colw).max(1.0);
+    let newest = ages[n - 1];
+    // ages fall as i grows: the samples of a column are a run [a, b)
+    let (mut a, mut b) = (0usize, 0usize);
+    for (x, o) in out.iter_mut().enumerate() {
+        let age = window - (x as f32 + 0.5) * colw;
+        while a < n && ages[a] > age + reach {
+            a += 1;
+        }
+        while b < n && ages[b] >= age - reach {
+            b += 1;
+        }
+        let (mut lo, mut hi, mut sum, mut wsum) = (f32::MAX, f32::MIN, 0.0, 0.0);
+        for i in a..b {
+            let (v, d) = (val(i), (ages[i] - age).abs());
+            let w = (1.0 - d / reach).max(0.02);
+            sum += v * w;
+            wsum += w;
+            if d <= half {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo <= hi {
+            let mean = sum / wsum;
+            *o = Some((lo.min(mean), mean, hi.max(mean)));
+        } else if age < newest && newest <= 2.5 {
+            let v = val(n - 1);
+            *o = Some((v, v, v));
+        }
+    }
+    // soften the edges of the range: without this every sample is a hard-edged box
+    let r = ((half / colw / 2.0) as usize).min(w_px / 8);
+    if r >= 1 {
+        let src = out.clone();
+        for (x, o) in out.iter_mut().enumerate() {
+            let Some((_, mean, _)) = *o else { continue };
+            let (mut lo, mut hi, mut k) = (0.0, 0.0, 0.0);
+            for c in src.iter().take((x + r + 1).min(w_px)).skip(x.saturating_sub(r)).flatten() {
+                lo += c.0;
+                hi += c.2;
+                k += 1.0;
+            }
+            *o = Some(((lo / k).min(mean), mean, (hi / k).max(mean)));
+        }
+    }
+    out
 }
 
 /// Per dot column (oldest left, now right): the max sample that falls into it.
@@ -1145,61 +1242,37 @@ fn columns(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window
     out
 }
 
-/// Points of one series for a pixel graph `w_px` wide: x by time over the window (now = right edge), value /
-/// ymax. Samples more than 2.5 s apart are not joined (a NaN point sits between them).
-fn plot_points(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window: f32, ymax: f32, w_px: usize) -> Vec<(f32, f32)> {
-    let n = times.len().min(data.len());
-    let (ot, od) = (times.len() - n, data.len() - n);
-    let w = w_px as f32;
-    let age = |i: usize| now.saturating_duration_since(times[ot + i]).as_secs_f32();
-    let val = |i: usize| if ymax > 0.0 { (data[od + i] / ymax).clamp(0.0, 1.0) } else { 0.0 };
-    let x_of = |a: f32| (window - a) / window * w;
-    let Some(first) = (0..n).find(|i| age(*i) <= window) else { return Vec::new() };
-    let mut out = Vec::with_capacity(n - first + 3);
-    if first > 0 {
-        // where the line from the sample just outside the window crosses the left edge
-        let (a0, a1) = (age(first - 1), age(first));
-        if a0 - a1 <= 2.5 && a0 > a1 {
-            let f = (a0 - window) / (a0 - a1);
-            out.push((0.0, val(first - 1) + (val(first) - val(first - 1)) * f));
-        }
-    }
-    let mut prev: Option<(f32, f32)> = None; // (age, x)
-    for i in first..n {
-        let a = age(i);
-        let x = x_of(a);
-        if let Some((pa, px)) = prev {
-            if pa - a > 2.5 {
-                out.push(((px + x) / 2.0, f32::NAN));
-            }
-        }
-        out.push((x, val(i)));
-        prev = Some((a, x));
-    }
-    // the newest sample is less than one interval old: hold it up to "now"
-    if let Some((a, x)) = prev {
-        if a <= 2.5 && x < w {
-            out.push((w, val(n - 1)));
-        }
-    }
-    out
-}
-
 fn window_label(secs: f32) -> String {
     if secs < 60.0 { format!("{secs:.0}s") } else { format!("{:.0}m", secs / 60.0) }
 }
 
+/// What the top right of a big graph says: the window, whether it follows the history, and the keys.
+fn zoom_hint(window: f32, auto: bool, wide: bool) -> String {
+    let l = window_label(window);
+    match (auto, wide) {
+        (true, true) => format!(" {l} auto · +/- zoom · esc close "),
+        (true, false) => format!(" {l} auto · +/- · esc "),
+        (false, true) => format!(" {l} · +/- zoom · esc close · a auto "),
+        (false, false) => format!(" {l} · +/- · esc · a "),
+    }
+}
+
+/// One big graph. `right` is the text at the top right; `gutter` = least width of the label column on the
+/// left (graphs stacked in one popup line up when they share it).
 #[allow(clippy::too_many_arguments)]
 fn tgraph(
-    buf: &mut Buffer, area: Rect, title: String, hist: &History, series: &[GSeries<'_>], ymax: f32, yfmt: &dyn Fn(f32) -> String,
-    window: f32, kind: GKind, p: Pal, g: &mut Gfx, key: u64,
+    buf: &mut Buffer, area: Rect, title: String, right: String, hist: &History, series: &[GSeries<'_>], ymax: f32, yfmt: &dyn Fn(f32) -> String,
+    window: f32, gutter: u16, p: Pal, g: &mut Gfx, key: u64,
 ) {
+    // the title gives way to the text on the right (window and keys)
+    let room = (area.width as usize).saturating_sub(2 + fmt::width(&right) + 1);
+    let title = if fmt::width(&title) > room { format!("{} ", fmt::trunc(title.trim_end(), room.saturating_sub(1))) } else { title };
     let b = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(p.dim))
         .title_top(Line::styled(title, Style::default().fg(p.main).add_modifier(Modifier::BOLD)))
-        .title_top(Line::styled(format!(" {} · +/- zoom ", window_label(window)), Style::default().fg(p.dim)).right_aligned());
+        .title_top(Line::styled(right, Style::default().fg(p.dim)).right_aligned());
     let inner = b.inner(area);
     b.render(area, buf);
     if inner.width < 12 || inner.height < 3 {
@@ -1207,12 +1280,46 @@ fn tgraph(
     }
     let ymax = if ymax > 0.0 { ymax } else { 1.0 };
     let ylabels = [yfmt(ymax), yfmt(ymax / 2.0), yfmt(0.0)];
-    let ylw = ylabels.iter().map(|s| fmt::width(s)).max().unwrap_or(0) as u16 + 1;
-    // legend column on the right when there is room
-    let lw = series.iter().map(|s| 2 + fmt::width(&s.name) + 1 + fmt::width(&s.val)).max().unwrap_or(0) as u16 + 2;
-    let lw = if inner.width >= lw + ylw + 24 { lw } else { 0 };
-    let plot = Rect::new(inner.x + ylw, inner.y, inner.width - ylw - lw, inner.height - 1);
+    let ylw = (ylabels.iter().map(|s| fmt::width(s)).max().unwrap_or(0) as u16 + 1).max(gutter).min(inner.width - 8);
+    // legend: a line under the title (more when it does not fit), so the graph keeps the full width
+    let item_w = |s: &GSeries<'_>| (2 + fmt::width(&s.name) + 1 + fmt::width(&s.val)) as u16;
+    let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut used = 0u16;
+    for (k, s) in series.iter().enumerate() {
+        let w = item_w(s);
+        if used > 0 && used + 3 + w > inner.width - ylw {
+            lines.push(Vec::new());
+            used = 0;
+        }
+        used += if used > 0 { 3 } else { 0 } + w;
+        if let Some(l) = lines.last_mut() {
+            l.push(k);
+        }
+    }
+    let lh = (lines.len() as u16).min(inner.height.saturating_sub(3) / 2);
+    for (row, l) in lines.iter().take(lh as usize).enumerate() {
+        let (mut x, y) = (inner.x + ylw, inner.y + row as u16);
+        let end = inner.x + inner.width;
+        for k in l {
+            let s = &series[*k];
+            let c = if p.online { s.color } else { p.dim };
+            let mut name_st = Style::default().fg(p.soft);
+            let mut val_st = Style::default().fg(if p.online { p.text } else { p.dim });
+            if s.bold {
+                name_st = Style::default().fg(c).add_modifier(Modifier::BOLD);
+                val_st = val_st.add_modifier(Modifier::BOLD);
+            }
+            buf.set_stringn(x, y, "━", end.saturating_sub(x) as usize, Style::default().fg(c));
+            let (nx, _) = buf.set_stringn(x + 2, y, &s.name, end.saturating_sub(x + 2) as usize, name_st);
+            let (vx, _) = buf.set_stringn(nx + 1, y, &s.val, end.saturating_sub(nx + 1) as usize, val_st);
+            x = vx + 3;
+        }
+    }
+    let plot = Rect::new(inner.x + ylw, inner.y + lh, inner.width - ylw, inner.height - 1 - lh);
     let (pw, ph) = (plot.width as usize, plot.height as usize);
+    if ph == 0 {
+        return;
+    }
     // y labels (top, middle, bottom) + a faint guide at 50 %
     let mid = (ph - 1) / 2;
     for (row, s) in [(0usize, &ylabels[0]), (mid, &ylabels[1]), (ph - 1, &ylabels[2])] {
@@ -1234,23 +1341,23 @@ fn tgraph(
         let now = Instant::now();
         let empty = VecDeque::new();
         g.image(buf, plot, key, &mut |w, h| {
-            let order: Vec<usize> = match kind {
-                GKind::Filled => (0..series.len()).collect(),
-                GKind::Lines => (0..series.len()).rev().collect(),
-            };
-            let ss: Vec<raster::Series> = order
-                .into_iter()
-                .map(|si| {
-                    let s = &series[si];
-                    raster::Series {
-                        pts: plot_points(&hist.times, s.data.unwrap_or(&empty), now, window, ymax, w),
-                        paint: raster::Paint::Flat(rgb8(if p.online { s.color } else { p.dim })),
-                        filled: kind == GKind::Filled,
-                        bold: s.bold,
-                    }
+            let ss: Vec<raster::Band> = series
+                .iter()
+                .enumerate()
+                .map(|(si, s)| raster::Band {
+                    cols: band_cols(&hist.times, s.data.unwrap_or(&empty), now, window, ymax, w, smooth_s(window)),
+                    paint: if !p.online {
+                        raster::Paint::Flat(rgb8(p.dim))
+                    } else if s.heat {
+                        strip_paint(p)
+                    } else {
+                        raster::Paint::Flat(rgb8(s.color))
+                    },
+                    fill: si == 0,
+                    bold: s.bold,
                 })
                 .collect();
-            raster::plot(w, h, &ss, true)
+            raster::bands(w, h, &ss)
         })
     };
     if !drawn {
@@ -1259,14 +1366,10 @@ fn tgraph(
         let levels = ph * 4;
         let now = Instant::now();
         let dcols = pw * 2;
-        let order: Vec<usize> = match kind {
-            GKind::Filled => (0..series.len()).collect(),
-            // lines: the first series (e.g. the total) is drawn last = on top
-            GKind::Lines => (0..series.len()).rev().collect(),
-        };
         let empty = VecDeque::new();
-        for si in order {
-            let s = &series[si];
+        // the first series is an area, the others are lines on top of it
+        for (si, s) in series.iter().enumerate() {
+            let kind = if si == 0 { GKind::Filled } else { GKind::Lines };
             let col = columns(&hist.times, s.data.unwrap_or(&empty), now, window, dcols);
             let mut cell_bits: Vec<u8> = vec![0; pw * ph];
             match kind {
@@ -1333,45 +1436,66 @@ fn tgraph(
             }
         }
     }
-    // legend
-    if lw > 0 {
-        let lx = plot.x + plot.width + 2;
-        for (k, s) in series.iter().enumerate() {
-            if k >= inner.height as usize {
-                break;
-            }
-            let y = inner.y + k as u16;
-            let c = if p.online { s.color } else { p.dim };
-            let mut name_st = Style::default().fg(p.soft);
-            let mut val_st = Style::default().fg(c);
-            if s.bold {
-                name_st = Style::default().fg(c).add_modifier(Modifier::BOLD);
-                val_st = val_st.add_modifier(Modifier::BOLD);
-            }
-            buf.set_stringn(lx, y, "━", 1, Style::default().fg(c));
-            let (nx, _) = buf.set_stringn(lx + 2, y, &s.name, (lw - 2) as usize, name_st);
-            buf.set_stringn(nx + 1, y, &s.val, (lx + lw).saturating_sub(nx + 1) as usize, val_st);
-        }
-    }
+}
+
+/// Seconds the average line of a big graph is smoothed over: next to nothing in the one-minute window (every
+/// sample shows), 5 s from the 10-minute window on.
+fn smooth_s(window: f32) -> f32 {
+    (window / 120.0).clamp(1.0, 5.0)
 }
 
 const PALETTE2: [Color; 6] = [VIOLET, AMBER, ORANGE, Color::Rgb(0x7f, 0xd8, 0xff), Color::Rgb(0xa0, 0xa0, 0xa0), PINK];
 
-/// n distinct bright colours around the hue wheel (per-core lines).
-fn wheel(i: usize, n: usize) -> Color {
-    let h = (i as f32 / n.max(1) as f32) * 6.0;
-    let x = 1.0 - ((h % 2.0) - 1.0).abs();
-    let (r, g, b) = match h as u32 {
-        0 => (1.0, x, 0.0),
-        1 => (x, 1.0, 0.0),
-        2 => (0.0, 1.0, x),
-        3 => (0.0, x, 1.0),
-        4 => (x, 0.0, 1.0),
-        _ => (1.0, 0.0, x),
+/// Width of the label column of the core rows ("c11 100% ").
+const CORE_LABEL_W: u16 = 9;
+
+/// One row per core: its name and load now, then its history as a strip where brighter and hotter means
+/// busier. Lined up with the graph above (same left column, same window).
+#[allow(clippy::too_many_arguments)]
+fn core_heat(buf: &mut Buffer, area: Rect, s: &Snapshot, hist: &History, window: f32, p: Pal, g: &mut Gfx, key: u64) {
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.faint))
+        .title_top(Line::styled(" cores ", Style::default().fg(p.dim)))
+        .title_top(Line::styled(" brighter = busier ", Style::default().fg(scale(p.dim, 0.8))).right_aligned());
+    let inner = b.inner(area);
+    b.render(area, buf);
+    if inner.width <= CORE_LABEL_W + 4 || inner.height == 0 {
+        return;
+    }
+    let rows = s.cpu.cores.len().min(inner.height as usize);
+    for (i, c) in s.cpu.cores.iter().take(rows).enumerate() {
+        let y = inner.y + i as u16;
+        let (nx, _) = buf.set_stringn(inner.x, y, format!("c{i:<3}"), 4, Style::default().fg(p.dim));
+        buf.set_stringn(nx, y, format!("{c:>3.0}%"), (CORE_LABEL_W - 4) as usize, Style::default().fg(p.text));
+    }
+    let strip = Rect::new(inner.x + CORE_LABEL_W, inner.y, inner.width - CORE_LABEL_W, rows as u16);
+    let now = Instant::now();
+    let empty = VecDeque::new();
+    let row_vals = |w: usize| -> Vec<Vec<Option<f32>>> {
+        (0..rows)
+            .map(|i| {
+                let data = hist.get(&format!("core{i}")).unwrap_or(&empty);
+                band_cols(&hist.times, data, now, window, 100.0, w, 0.0).into_iter().map(|c| c.map(|c| c.2)).collect()
+            })
+            .collect()
     };
-    // pastel: mix with white
-    let f = |c: f32| ((0.35 + 0.65 * c) * 255.0) as u8;
-    Color::Rgb(f(r), f(g), f(b))
+    let sat = if p.online { p.sat } else { 0.0 };
+    if g.image(buf, strip, key, &mut |w, h| raster::heat_rows(w, h, &row_vals(w), sat)) {
+        return;
+    }
+    // text: one block character per cell, taller and hotter with the load
+    const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    for (i, row) in row_vals(strip.width as usize).into_iter().enumerate() {
+        for (x, v) in row.into_iter().enumerate() {
+            let Some(v) = v else { continue };
+            let c = raster::heat(v, sat);
+            if let Some(cell) = buf.cell_mut(Position::new(strip.x + x as u16, strip.y + i as u16)) {
+                cell.set_char(BLOCKS[((v * 7.0).round() as usize).min(7)]).set_fg(Color::Rgb(c.0, c.1, c.2));
+            }
+        }
+    }
 }
 
 fn pct_fmt(v: f32) -> String {
@@ -1382,10 +1506,9 @@ fn max_of(d: Option<&VecDeque<f32>>) -> f32 {
     d.map_or(0.0, |d| d.iter().copied().fold(0.0, f32::max))
 }
 
+/// The big graphs take the whole screen: nothing of the view behind them shows at the edges.
 fn popup_area(full: Rect) -> Rect {
-    let w = (full.width as u32 * 94 / 100) as u16;
-    let h = (full.height as u32 * 92 / 100) as u16;
-    Rect::new(full.x + (full.width - w) / 2, full.y + (full.height - h) / 2, w.max(20).min(full.width), h.max(8).min(full.height))
+    full
 }
 
 /// Split off `bottom_h` rows at the bottom.
@@ -1394,7 +1517,8 @@ fn split(area: Rect, bottom_h: u16) -> (Rect, Rect) {
     (Rect::new(area.x, area.y, area.width, gh), Rect::new(area.x, area.y + gh, area.width, area.height - gh))
 }
 
-pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32, gfx: &mut Gfx, panels: &mut procs::Panels, hits: &mut procs::Hits) {
+#[allow(clippy::too_many_arguments)]
+pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32, auto: bool, gfx: &mut Gfx, panels: &mut procs::Panels, hits: &mut procs::Hits) {
     // one image per graph of the popup
     let gkey = |n: u64| {
         use std::hash::{Hash, Hasher};
@@ -1412,23 +1536,21 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
     let h = &m.hist;
     let name = &m.cfg.name;
     let detail_h = |want: u16| want.min(area.height / 3);
+    // the first graph says how to zoom and close; the ones under it only name the window
+    let hint = zoom_hint(window, auto, area.width >= 100);
+    let wl = format!(" {} ", window_label(window));
     match t {
         Target::Cpu(_) => {
             let n = s.cpu.cores.len();
             let has_temp = h.get("cpu.temp").is_some();
-            let th = if has_temp { (area.height / 4).clamp(5, 10).min(area.height / 2) } else { 0 };
-            let (ga, ta) = split(area, th);
-            let mut series = vec![GSeries { name: "total".into(), data: h.get("cpu"), color: p.main, bold: true, val: fmt::pct(s.cpu.tot) }];
-            for (i, c) in s.cpu.cores.iter().enumerate() {
-                let mhz = s.cpu.mhz.get(i).map(|m| format!(" {:.1}G", *m as f32 / 1000.0)).unwrap_or_default();
-                series.push(GSeries {
-                    name: format!("c{i:<2}"),
-                    data: h.get(&format!("core{i}")),
-                    color: wheel(i, n),
-                    bold: false,
-                    val: format!("{:>3.0}%{mhz}", c),
-                });
-            }
+            let th = if has_temp { (area.height / 5).clamp(5, 9).min(area.height / 3) } else { 0 };
+            let (upper, ta) = split(area, th);
+            // one row per core under the total: which core was busy when
+            let ch = (n as u16 + 2).min(upper.height / 2);
+            let (ga, ca) = split(upper, ch);
+            // the three parts share the left column, so their time axes line up
+            let gutter = CORE_LABEL_W;
+            let series = [GSeries { name: "total".into(), data: h.get("cpu"), color: p.main, bold: true, val: fmt::pct(s.cpu.tot), heat: true }];
             let mut title = format!(" {name} CPU · {} · {n} threads", s.cpu.name);
             let mhz = avg_mhz(s);
             if mhz > 0 {
@@ -1438,12 +1560,13 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
                 title.push_str(&format!(" · {w:.0}W"));
             }
             title.push_str(&format!(" · load {:.1} {:.1} {:.1} ", s.load[0], s.load[1], s.load[2]));
-            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Lines, p, gfx, gkey(0));
+            tgraph(f.buffer_mut(), ga, title, hint, h, &series, 100.0, &pct_fmt, window, gutter, p, gfx, gkey(0));
+            core_heat(f.buffer_mut(), ca, s, h, window, p, gfx, gkey(7));
             if has_temp {
                 let tmax = max_of(h.get("cpu.temp")).max(100.0);
                 let tv = s.cpu.temp.map_or("--".into(), |t| format!("{t:.0}°C"));
-                let ts = [GSeries { name: "temp".into(), data: h.get("cpu.temp"), color: AMBER, bold: false, val: tv }];
-                tgraph(f.buffer_mut(), ta, " CPU temperature ".into(), h, &ts, tmax, &|v| format!("{v:.0}°C"), window, GKind::Filled, p, gfx, gkey(1));
+                let ts = [GSeries { name: "temp".into(), data: h.get("cpu.temp"), color: AMBER, bold: false, val: tv, heat: true }];
+                tgraph(f.buffer_mut(), ta, " CPU temperature ".into(), wl, h, &ts, tmax, &|v| format!("{v:.0}°C"), window, gutter, p, gfx, gkey(1));
             }
         }
         Target::Gpu(_, gi) => {
@@ -1459,12 +1582,12 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
             let vh = gall.height * 2 / 5;
             let (ga, va) = split(gall, vh);
             // load + engines (filled)
-            let mut series = vec![GSeries { name: "load".into(), data: h.get(&format!("gpu{gi}")), color: p.main, bold: true, val: g.use_.map_or("--".into(), fmt::pct) }];
+            let mut series = vec![GSeries { name: "load".into(), data: h.get(&format!("gpu{gi}")), color: p.main, bold: true, val: g.use_.map_or("--".into(), fmt::pct), heat: true }];
             for (k, (e, v)) in g.eng.iter().enumerate() {
-                series.push(GSeries { name: e.clone(), data: h.get(&format!("gpu{gi}.{e}")), color: PALETTE2[k % PALETTE2.len()], bold: false, val: fmt::pct(*v) });
+                series.push(GSeries { name: e.clone(), data: h.get(&format!("gpu{gi}.{e}")), color: PALETTE2[k % PALETTE2.len()], bold: false, val: fmt::pct(*v), heat: false });
             }
             let title = format!(" {name} {} · {} · {} ", g.kind, g.name, g.pci);
-            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(2));
+            tgraph(f.buffer_mut(), ga, title, hint, h, &series, 100.0, &pct_fmt, window, 0, p, gfx, gkey(2));
             // VRAM (own graph)
             if let (Some(u), Some(tot)) = (g.vram_used, g.vram_total) {
                 let mut vs = vec![GSeries {
@@ -1473,16 +1596,17 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
                     color: p.main,
                     bold: true,
                     val: format!("{} {}/{}", fmt::pct(pct(u, tot)), fmt::kib(u), fmt::kib(tot)),
+                    heat: true,
                 }];
                 if let (Some(gu), Some(gt)) = (g.gtt_used, g.gtt_total) {
-                    vs.push(GSeries { name: "GTT".into(), data: h.get(&format!("gpu{gi}.gtt")), color: VIOLET, bold: false, val: format!("{} {}/{}", fmt::pct(pct(gu, gt)), fmt::kib(gu), fmt::kib(gt)) });
+                    vs.push(GSeries { name: "GTT".into(), data: h.get(&format!("gpu{gi}.gtt")), color: VIOLET, bold: false, val: format!("{} {}/{}", fmt::pct(pct(gu, gt)), fmt::kib(gu), fmt::kib(gt)), heat: false });
                 }
-                tgraph(f.buffer_mut(), va, " VRAM ".into(), h, &vs, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(3));
+                tgraph(f.buffer_mut(), va, " VRAM ".into(), wl, h, &vs, 100.0, &pct_fmt, window, 0, p, gfx, gkey(3));
             } else if let Some(u) = g.sys_used {
                 let key = format!("gpu{gi}.vram_kib");
                 let ymax = (max_of(h.get(&key)) * 1.25).max(64.0 * 1024.0);
-                let vs = [GSeries { name: "client mem".into(), data: h.get(&key), color: p.main, bold: true, val: format!("{} (shared RAM)", fmt::kib(u)) }];
-                tgraph(f.buffer_mut(), va, " VRAM · client memory in shared RAM ".into(), h, &vs, ymax, &|v| fmt::kib(v as u64), window, GKind::Filled, p, gfx, gkey(4));
+                let vs = [GSeries { name: "client mem".into(), data: h.get(&key), color: p.main, bold: true, val: format!("{} (shared RAM)", fmt::kib(u)), heat: false }];
+                tgraph(f.buffer_mut(), va, " VRAM · client memory in shared RAM ".into(), wl, h, &vs, ymax, &|v| fmt::kib(v as u64), window, 0, p, gfx, gkey(4));
             }
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint)).title_top(Line::styled(" details · GPU clients (DRM fdinfo) ", Style::default().fg(p.dim)));
             let inner = b.inner(da);
@@ -1550,9 +1674,10 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
                     color: if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] },
                     bold: k == 0,
                     val: it.parts.0.first().map(|x| x.0.clone()).unwrap_or_default(),
+                    heat: k == 0,
                 })
                 .collect();
-            tgraph(f.buffer_mut(), ga, format!(" {name} memory (% of each pool; zram = stored / disksize, zswap = % of RAM) "), h, &series, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(5));
+            tgraph(f.buffer_mut(), ga, format!(" {name} memory (% of each pool; zram = stored / disksize, zswap = % of RAM) "), hint, h, &series, 100.0, &pct_fmt, window, 0, p, gfx, gkey(5));
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -1577,9 +1702,10 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
                     color: if k == 0 { p.main } else { PALETTE2[(k - 1) % PALETTE2.len()] },
                     bold: k == 0,
                     val: format!("{}/s", fmt::rate(*now)),
+                    heat: false,
                 })
                 .collect();
-            tgraph(f.buffer_mut(), ga, format!(" {name} network + disks "), h, &series, maxv, &|v| format!("{}/s", fmt::rate(v as u64)), window, GKind::Filled, p, gfx, gkey(6));
+            tgraph(f.buffer_mut(), ga, format!(" {name} network + disks "), hint, h, &series, maxv, &|v| format!("{}/s", fmt::rate(v as u64)), window, 0, p, gfx, gkey(6));
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -1628,7 +1754,9 @@ pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
     if let Some(t) = ui.expanded.clone() {
         // only the popup's own rows can be clicked while it is open
         ui.proc_hits.clear();
-        draw_expanded(f, ms, &t, ui.window(), &mut ui.gfx, &mut ui.panels, &mut ui.proc_hits);
+        let window = ui.window_for(ms[t.machine()].hist.span());
+        ui.shown_window = window;
+        draw_expanded(f, ms, &t, window, ui.is_auto(), &mut ui.gfx, &mut ui.panels, &mut ui.proc_hits);
     }
     draw_modal(f, ms, ui);
 }
@@ -2018,29 +2146,6 @@ mod tests {
         ui.expanded = None;
         assert!(count(&view(&ms, &mut ui, 140, 40).1, b"a=d,d=I") >= 1);
     }
-    #[test]
-    fn popup_points_follow_time_and_keep_gaps() {
-        let now = Instant::now();
-        let ago = |s: u64| now - Duration::from_secs(s);
-        let times: VecDeque<Instant> = [20, 19, 18, 5, 4, 3, 2, 1, 0].into_iter().map(ago).collect();
-        let data: VecDeque<f32> = std::iter::repeat_n(50.0, times.len()).collect();
-        let pts = plot_points(&times, &data, now, 60.0, 100.0, 600);
-        assert!((pts[0].0 - 400.0).abs() < 1.0, "{:?}", pts[0]);
-        assert_eq!(pts[0].1, 0.5);
-        assert_eq!(pts.iter().filter(|p| p.1.is_nan()).count(), 1, "one break for the 13 s hole");
-        assert!(pts.windows(2).all(|w| w[0].0 <= w[1].0));
-        assert!((pts[pts.len() - 1].0 - 600.0).abs() < 1.0);
-    }
-    #[test]
-    fn popup_points_outside_the_window_are_dropped() {
-        let now = Instant::now();
-        let times: VecDeque<Instant> = [100u64, 90, 10, 9].into_iter().map(|s| now - Duration::from_secs(s)).collect();
-        let data: VecDeque<f32> = [1.0, 2.0, 3.0, 4.0].into_iter().collect();
-        let pts = plot_points(&times, &data, now, 60.0, 100.0, 600);
-        assert!(pts.iter().all(|p| p.0 >= 0.0), "{pts:?}");
-        assert!(plot_points(&VecDeque::new(), &VecDeque::new(), now, 60.0, 100.0, 600).is_empty());
-    }
-
     // --- glance fixes ---
 
     fn test_pal() -> Pal {
@@ -2511,5 +2616,176 @@ mod tests {
         m.snap.as_mut().unwrap().bat = Some(netmon_proto::Bat { pct: 80.0, chg: true, temp: None, w: Some(12.4) });
         let (buf, _) = view(std::slice::from_ref(&m), &mut folded_ui(&[], false), 140, 40);
         assert!(text(&buf).lines().next().is_some_and(|l| l.contains("bat 80%") && l.contains("+12W")), "{}", text(&buf).lines().next().unwrap_or(""));
+    }
+
+    // --- big graphs: growing window, an hour of history, average + range, core heat rows ---
+
+    #[test]
+    fn the_window_grows_with_the_history() {
+        assert_eq!(auto_window(0.0), 60.0);
+        assert_eq!(auto_window(179.0), 60.0);
+        assert_eq!(auto_window(180.0), 300.0);
+        assert_eq!(auto_window(479.0), 300.0);
+        assert_eq!(auto_window(480.0), 600.0);
+        assert_eq!(auto_window(3600.0), 600.0, "it stays at 10 min by itself");
+    }
+    #[test]
+    fn zoom_goes_out_to_an_hour_and_back_to_automatic() {
+        assert_eq!(WINDOWS[WINDOWS.len() - 1], 3600.0);
+        let mut ui = Ui::default();
+        assert!(ui.is_auto());
+        assert_eq!(ui.window_for(100.0), 60.0);
+        assert_eq!(ui.window_for(1000.0), 600.0);
+        // + and - step from what is on screen
+        ui.shown_window = 600.0;
+        ui.zoom(false);
+        assert!(!ui.is_auto());
+        assert_eq!(ui.window_for(1000.0), 1800.0);
+        ui.shown_window = 1800.0;
+        ui.zoom(false);
+        ui.shown_window = 3600.0;
+        ui.zoom(false);
+        assert_eq!(ui.window_for(10.0), 3600.0, "a chosen window does not follow the history");
+        ui.zoom(true);
+        assert_eq!(ui.window_for(10.0), 1800.0);
+        ui.auto_zoom();
+        assert_eq!(ui.window_for(10.0), 60.0);
+        ui.shown_window = 60.0;
+        ui.zoom(true);
+        assert_eq!(ui.window_for(10.0), 30.0);
+        assert_eq!(window_label(3600.0), "60m");
+    }
+    #[test]
+    fn band_columns_average_and_keep_the_peaks() {
+        let now = Instant::now();
+        let times: VecDeque<Instant> = (0..=60u64).rev().map(|s| now - Duration::from_secs(s)).collect();
+        // flat 20 %, one spike to 100 % thirty seconds ago
+        let data: VecDeque<f32> = (0..=60u64).rev().map(|s| if s == 30 { 100.0 } else { 20.0 }).collect();
+        let cols = band_cols(&times, &data, now, 60.0, 100.0, 600, 5.0);
+        assert_eq!(cols.len(), 600);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let (lo, mean, hi) = cols[300].expect("data at the spike");
+        assert!(near(lo, 0.2), "{lo}");
+        assert!(near(hi, 1.0), "the peak stays visible: {hi}");
+        assert!(mean > 0.25 && mean < 0.5, "the average is smoothed: {mean}");
+        let (lo, mean, hi) = cols[100].expect("data");
+        assert!(near(lo, 0.2) && near(mean, 0.2) && near(hi, 0.2), "{lo} {mean} {hi}");
+        // between two samples the line is on the way from one to the other, not a step
+        let ramp: VecDeque<f32> = (0..=60u64).rev().map(|s| if s >= 30 { 0.0 } else { 100.0 }).collect();
+        let cols = band_cols(&times, &ramp, now, 60.0, 100.0, 600, 0.0);
+        let m = |x: usize| cols[x].expect("data").1;
+        assert!(m(302) > 0.05 && m(302) < m(305) && m(305) < 0.95, "{} {}", m(302), m(305));
+        assert!(cols[599].is_some(), "the newest sample reaches the right edge");
+    }
+    #[test]
+    fn band_columns_keep_holes_and_empty_history() {
+        let now = Instant::now();
+        let times: VecDeque<Instant> = [50u64, 49, 48, 10, 9, 8].into_iter().map(|s| now - Duration::from_secs(s)).collect();
+        let data: VecDeque<f32> = std::iter::repeat_n(50.0, 6).collect();
+        let cols = band_cols(&times, &data, now, 60.0, 100.0, 600, 5.0);
+        assert!(cols[110].is_some(), "at -49 s");
+        assert!(cols[300].is_none(), "nothing was measured at -30 s");
+        assert!(cols[0].is_none(), "nor at -60 s");
+        assert!(cols[599].is_none(), "the newest sample is 8 s old: no line up to now");
+        assert!(band_cols(&VecDeque::new(), &VecDeque::new(), now, 60.0, 100.0, 600, 5.0).iter().all(|c| c.is_none()));
+        assert!(band_cols(&times, &data, now, 60.0, 100.0, 0, 5.0).is_empty());
+    }
+    #[test]
+    fn the_popup_covers_the_whole_screen() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        for mut ui in [Ui::default(), kitty_ui()] {
+            ui.expanded = Some(Target::Gpu(0, 0));
+            let (buf, _) = view(&ms, &mut ui, 140, 40);
+            let t = text(&buf);
+            assert!(!t.contains("b processes") && !t.contains("a processes"), "nothing of the main view shows:\n{t}");
+            assert_eq!(popup_area(Rect::new(0, 0, 140, 40)), Rect::new(0, 0, 140, 40));
+        }
+    }
+    #[test]
+    fn the_cpu_popup_has_one_row_per_core_instead_of_twelve_lines() {
+        let ms = [machine("a", 60)];
+        let n = ms[0].snap.as_ref().expect("snap").cpu.cores.len();
+        for kitty in [false, true] {
+            let mut ui = if kitty { kitty_ui() } else { Ui::default() };
+            ui.expanded = Some(Target::Cpu(0));
+            let (buf, _) = view(&ms, &mut ui, 120, 50);
+            let t = text(&buf);
+            assert!(t.contains(" cores "), "{t}");
+            let rows = t.lines().filter(|l| (0..n).any(|i| l.starts_with(&format!("│ c{i} ")) || l.starts_with(&format!("│c{i} ")))).count();
+            assert_eq!(rows, n, "kitty {kitty}:\n{t}");
+            assert!(t.contains("━ total"), "{t}");
+            assert!(!t.contains("━ c1"), "no legend entry per core:\n{t}");
+        }
+    }
+    #[test]
+    fn the_legend_is_a_line_above_the_graph_and_the_graph_is_full_width() {
+        let ms = [machine("a", 60)];
+        let mut ui = kitty_ui();
+        ui.expanded = Some(Target::Gpu(0, 0));
+        let (buf, _) = view(&ms, &mut ui, 120, 50);
+        let t = text(&buf);
+        let legend = t.lines().position(|l| l.contains("━ load")).expect("legend line");
+        assert!(legend <= 2, "under the title: line {legend}\n{t}");
+        // the picture reaches the last column before the frame
+        let row = legend as u16 + 3;
+        assert!(buf[(118, row)].symbol().starts_with(kitty::PLACEHOLDER), "{:?}", buf[(118, row)].symbol());
+    }
+    #[test]
+    fn the_popup_says_how_to_zoom_and_close() {
+        let ms = [machine("a", 60)];
+        let mut ui = Ui::default();
+        ui.expanded = Some(Target::Mem(0));
+        let t = text(&view(&ms, &mut ui, 120, 40).0);
+        assert!(t.contains("1m auto"), "{t}");
+        assert!(t.contains("esc"), "{t}");
+        assert_eq!(ui.shown_window, 60.0);
+        ui.zoom(false);
+        let t = text(&view(&ms, &mut ui, 120, 40).0);
+        assert!(t.contains(" 2m ") && !t.contains("auto ·"), "{t}");
+    }
+
+    /// Not a check: writes the big-graph pictures for real samples so a person can look at them.
+    /// NETMON_DUMP=<dir with in.ndjson> cargo test ... dump_big_graphs -- --ignored
+    #[test]
+    #[ignore]
+    fn dump_big_graphs() {
+        let Ok(dir) = std::env::var("NETMON_DUMP") else { return };
+        let text = std::fs::read_to_string(format!("{dir}/in.ndjson")).expect("in.ndjson");
+        let snaps: Vec<Snapshot> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let live_t = snaps.last().expect("samples").t;
+        let last = snaps.last().expect("samples").clone();
+        let mut m = machine("a", 0);
+        m.ingest_backlog(snaps, live_t);
+        m.ingest(last);
+        let p = pal(&m);
+        let now = Instant::now();
+        let h = &m.hist;
+        for window in [60.0f32, 600.0, 3600.0] {
+            let band = |k: &str, paint, fill, bold| raster::Band { cols: band_cols(&h.times, h.get(k).expect(k), now, window, 100.0, 860, smooth_s(window)), paint, fill, bold };
+            let cpu = raster::bands(860, 420, &[band("cpu", strip_paint(p), true, true)]);
+            std::fs::write(format!("{dir}/cpu-{window}-860x420.rgba"), cpu).expect("write");
+            let rows: Vec<Vec<Option<f32>>> = (0..12).map(|i| band_cols(&h.times, h.get(&format!("core{i}")).expect("core"), now, window, 100.0, 860, 0.0).into_iter().map(|c| c.map(|c| c.2)).collect()).collect();
+            std::fs::write(format!("{dir}/cores-{window}-860x240.rgba"), raster::heat_rows(860, 240, &rows, p.sat)).expect("write");
+            let gpu = raster::bands(860, 420, &[band("gpu0", strip_paint(p), true, true), band("gpu0.VCN", raster::Paint::Flat(rgb8(VIOLET)), false, false)]);
+            std::fs::write(format!("{dir}/gpu-{window}-860x420.rgba"), gpu).expect("write");
+        }
+    }
+
+    #[test]
+    fn short_windows_are_smoothed_less() {
+        assert_eq!(smooth_s(60.0), 1.0);
+        assert_eq!(smooth_s(300.0), 2.5);
+        assert_eq!(smooth_s(600.0), 5.0);
+        assert_eq!(smooth_s(3600.0), 5.0);
+    }
+
+    #[test]
+    fn a_long_title_leaves_the_zoom_hint_readable() {
+        let ms = [machine("a-machine-with-a-long-name", 60)];
+        let mut ui = Ui::default();
+        ui.expanded = Some(Target::Cpu(0));
+        let t = text(&view(&ms, &mut ui, 100, 46).0);
+        let top = t.lines().next().expect("a line");
+        assert!(top.contains("─ 1m auto · +/- zoom · esc close "), "{top}");
     }
 }
