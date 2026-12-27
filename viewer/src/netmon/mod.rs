@@ -206,6 +206,13 @@ fn redraws(ev: &Event) -> bool {
     }
 }
 
+/// Set by SIGUSR1: another terminal joined the tmux session (see deploy/tmux-netmon.conf), send the images again.
+static RESEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_usr1(_: libc::c_int) {
+    RESEND.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn cell_px_now() -> (u16, u16) {
     window_size().map(|w| detect::cell_px(w.columns, w.rows, w.width, w.height)).unwrap_or((0, 0))
 }
@@ -221,6 +228,11 @@ fn tmux_passthrough_on() -> Option<(String, String)> {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    // first thing: until it is set, USR1 would end the program
+    // SAFETY: the handler only stores into an atomic
+    unsafe {
+        libc::signal(libc::SIGUSR1, on_usr1 as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
     let args = parse_args()?;
     let cfgs = args.machines;
     let (tx, rx) = mpsc::channel();
@@ -319,6 +331,12 @@ pub fn main() -> anyhow::Result<()> {
     let mut last_draw = Instant::now() - Duration::from_secs(5);
     let res: anyhow::Result<()> = (|| {
         loop {
+            if RESEND.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                ui.gfx.set_cell_px(cell_px_now());
+                ui.gfx.forget();
+                term.clear()?;
+                dirty = true;
+            }
             // an on-demand machine's collector runs while its panel is open, or while the machine is at home
             for (i, feed) in feeds.iter().enumerate() {
                 let Some(feed) = feed else { continue };

@@ -354,3 +354,30 @@ service and no open port:
   stopping its starter (root process, no pipe to break). The viewer's feed is not affected: it ends when the
   ssh pipe closes.
 
+
+## One shared viewer: `netmon` joins a tmux session (built 2026-12-27, owner's wish)
+
+Problem: every `netmon` start was its own viewer, each with its own ssh feed and collector on the Pixel; forgotten
+terminals added up (two were running when this was built).
+
+- `~/.local/bin/netmon` is now the launcher `deploy/bin/netmon`; the viewer binary is `~/.local/bin/netmon-viewer`.
+- The launcher runs `tmux -L netmon -f ~/.config/netmon/tmux.conf new-session -A -s netmon …`: netmon's own tmux
+  server (the owner's other tmux sessions and `~/.tmux.conf` are not involved), session `netmon`. First start
+  creates it with the viewer (`--graphics kitty` unless `--graphics` or `NETMON_GRAPHICS` is given); every
+  further start, from any terminal or device, joins it. `netmon-window` goes the same way.
+- Closing a terminal only leaves the session; the viewer keeps running. `q` ends the viewer and with it the
+  session, for every terminal. Arguments count only for the start that creates the session.
+- `netmon --own …` starts a viewer of its own outside the session. Without a terminal, with `--help`, or inside
+  the session the launcher runs the viewer directly.
+- Size: `window-size latest`, the screen has the size of the terminal used last; a second, differently sized
+  terminal sees it cut off or padded until it is used.
+- Images: a terminal that joins has none of the images. tmux hook `client-attached` sends USR1 to the pane if
+  it is `netmon-viewer`; the viewer then forgets what it sent (`Gfx::forget`) and sends everything again.
+  The hook checks the process name because a USR1 that reaches the starter before the viewer runs ends the
+  session (seen: two starts at the same instant, 0 of 4 survived; 8 of 8 after the check). The launcher also
+  starts the viewer with USR1 ignored, and the viewer sets its handler first thing.
+- Checked 2026-12-27 in nested test tmux: two starts → one viewer, two clients, one phone feed; closing one
+  terminal keeps it; `q` ends it for both; a late terminal gets the image transmissions. Not seen by the owner
+  yet in Ghostty and Termux side by side.
+- Way back: `install -m 755 ~/.local/bin/netmon-viewer ~/.local/bin/netmon`.
+- The Dell is unchanged (its old `netmon-session`/`netmon-loop` on the default tmux server, old binary).

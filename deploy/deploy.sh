@@ -18,8 +18,12 @@ fi
 mkdir -p "$HOME/.local/bin" "$HOME/.config/netmon" "$HOME/.config/systemd/user"
 install -m 755 target/release/netmon-collector "$HOME/.local/bin/netmon-collector.new"
 mv -f "$HOME/.local/bin/netmon-collector.new" "$HOME/.local/bin/netmon-collector"
-install -m 755 target/release/netmon "$HOME/.local/bin/netmon.new"
+# the viewer is netmon-viewer; `netmon` is the launcher that keeps one shared viewer in a tmux session
+install -m 755 target/release/netmon "$HOME/.local/bin/netmon-viewer.new"
+mv -f "$HOME/.local/bin/netmon-viewer.new" "$HOME/.local/bin/netmon-viewer"
+install -m 755 deploy/bin/netmon "$HOME/.local/bin/netmon.new"
 mv -f "$HOME/.local/bin/netmon.new" "$HOME/.local/bin/netmon"
+install -m 644 deploy/tmux-netmon.conf "$HOME/.config/netmon/tmux.conf"
 mkdir -p "$HOME/bin"
 install -m 755 deploy/bin/netmon-window "$HOME/bin/netmon-window"
 printf 'NETMON_BIND=100.108.8.60:9851\nNETMON_ARGS=--mount /\n' > "$HOME/.config/netmon/collector.env"
@@ -44,4 +48,4 @@ systemctl --user daemon-reload
 systemctl --user enable netmon-collector.service >/dev/null
 systemctl --user restart netmon-collector.service
 REMOTE
-echo "deployed. viewer: netmon-window (own Ghostty window), or ~/.local/bin/netmon in any terminal"
+echo "deployed. netmon-window (own Ghostty window) or netmon in any terminal: both join the one shared session"
