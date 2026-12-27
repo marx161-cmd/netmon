@@ -425,7 +425,7 @@ and let them read the same collector; the Pixel can run its own viewer.
   one synchronized update (mode 2026); 20 s recorded afterwards, no black frame. Termux never showed it.
 - `--top-rows N` leaves the first N rows empty (also under a big graph and dialogs).
 
-## More telemetry: the sensors line and the sensors view (built 2026-12-27 night, NOT committed yet)
+## More telemetry: the sensors line and the sensors view (built 2026-12-27 night)
 
 Owner 2026-12-27: "could we grab more like telemetry data"; the Pixel's GPU block was "super bare"; the Dell
 is "the least interesting". So: Pixel and comrade; the Dell's collector was left as it is and shows no
