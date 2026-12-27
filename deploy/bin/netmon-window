@@ -1,0 +1,6 @@
+#!/bin/bash
+# DESC: open netmon in its own Ghostty window without title bar or other chrome (pixel graphs on)
+# TAGS: netmon monitor ghostty window
+# ARGS: [netmon arguments...]
+exec ghostty --title=netmon --window-decoration=none --gtk-titlebar=false --confirm-close-surface=false --background=000000 \
+    -e "$HOME/.local/bin/netmon" --graphics kitty "$@"

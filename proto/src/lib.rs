@@ -38,6 +38,9 @@ pub struct Snapshot {
     /// The collector's own cost: CPU percent of one core, RSS KiB.
     pub self_cpu: f32,
     pub self_rss: u64,
+    /// Battery, on machines that have one (omitted elsewhere, so their lines stay as they were).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bat: Option<Bat>,
     /// Part of the history backlog sent on connect (not a live sample).
     #[serde(default, skip_serializing_if = "is_false")]
     pub bl: bool,
@@ -45,6 +48,17 @@ pub struct Snapshot {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Bat {
+    /// Charge, percent.
+    pub pct: f32,
+    /// Charging (or full on the charger).
+    pub chg: bool,
+    pub temp: Option<f32>,
+    /// Power into the battery, W (negative while discharging).
+    pub w: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -91,9 +105,9 @@ pub struct Zram {
 pub struct Gpu {
     /// Short marketing name, e.g. "RX 9060 XT".
     pub name: String,
-    /// "dGPU" or "iGPU".
+    /// "dGPU", "iGPU", or on a Pixel "GPU" / "NPU".
     pub kind: String,
-    /// "amd" | "intel".
+    /// "amd" | "intel" | "pixel".
     pub vendor: String,
     pub pci: String,
     pub use_: Option<f32>,

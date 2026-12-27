@@ -8,6 +8,8 @@ One system monitor for a whole Tailscale network.
 - `proto/` — the shared wire format.
 - `viewer/` — a patched [bottom](https://github.com/ClementTsang/bottom) 0.14.1: one block per machine, memory as
   fill bars, big history graphs, zoom; a machine that drops out greys out and reconnects.
+  Graphs are real images in terminals that speak the kitty graphics protocol (Ghostty, kitty, my Termux build),
+  braille everywhere else.
 - `DESIGN.md` — the design notes and what was built.
 
 Credits: the viewer is [bottom](https://github.com/ClementTsang/bottom) by Clement Tsang (MIT, licence kept in

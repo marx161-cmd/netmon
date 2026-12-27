@@ -1,6 +1,8 @@
 # netmon -- network-wide system monitor (design notes + as built)
 
-Started 2026-11-22 ~02:20 with the user. Status: v1 BUILT + LIVE 2026-11-22 ~02:50; v2 BUILT + LIVE 2026-11-23 ~12:25 (see "As built (v2)" at the end).
+Started 2026-11-22 ~02:20 with the user. Status: v1 BUILT + LIVE 2026-11-22 ~02:50; v2 BUILT + LIVE 2026-11-23 ~12:25; parked 2026-12-14; reopened 2026-12-27:
+v3 (pixel graphs) BUILT, not deployed yet (see "As built (v3)" at the end). Plan for the rest (folding machines,
+process actions, Pixel panel): `docs/superpowers/specs/2026-12-27-netmon-revival-design.md`.
 
 ## Why
 btop's fixed box layout scales badly to small screens (user). bottom (ratatui, MIT; `~/.local/bin/btm` 0.14.1 +
@@ -170,3 +172,141 @@ backlog by `nc` against a test collector on 127.0.0.1 (367 bl lines, oldest firs
 Rough edges: per-core graph at full load is a dense band (inherent to 12 lines at ~100 %); in a filled multi-series
 graph a cell shows one colour (the later series where both have dots).
 
+## As built (v3, 2026-12-27): pixel graphs
+
+Why: the owner left btop for netmon to get real graphs; braille was the reason netmon was parked. A test
+(`spike/graphtest.py`, panel 4) showed kitty-protocol images through Unicode placeholders working in Ghostty and in
+the owner's Termux build, also through tmux. Spec and plan: `docs/superpowers/`.
+
+Every history graph is an image when the terminal can do it: the CPU strip, per-core strips, GPU load strips and all
+popup graphs. Fill bars (RAM, VRAM, zram, swap) stay text. Heights and layout are unchanged.
+
+Code: `viewer/src/netmon/gfx/`.
+- `raster.rs`: samples to RGBA. Filled = area with a vertical alpha gradient and a bright top edge; lines for the
+  per-core CPU popup. Later series are blended over earlier ones (no more "one colour per cell").
+- `kitty.rs`: the escape sequences. Images are uploaded with `a=T,U=1` (virtual placement) and shown by placeholder
+  cells (U+10EEEE + row and column diacritics) that ratatui prints like text; the image id is the cell's 256-colour
+  foreground, so ids are 1..=255 (tmux passes those unchanged).
+- `tiles.rs`: a strip is cut into tiles of 8 cells (16 samples). Cells are numbered by absolute sample number
+  (`History::total()`), so a finished tile never changes: it is uploaded once and scrolls by re-pointing cells. Only
+  the newest tile is resent each second.
+- `mod.rs` (`Gfx`): the cache. Per frame: uploads for new or changed tiles, deletes for what was not drawn. A change
+  of cell size (resize, font) drops everything. No free id: that graph draws as braille.
+- `detect.rs`: `--graphics auto|kitty|text` (and `NETMON_GRAPHICS`). `auto` asks the terminal (kitty query + device
+  attributes, 300 ms); inside tmux it cannot ask, so there it is text unless told `kitty`. No pixel size from the
+  terminal: text.
+- Popup graphs are one image each, rendered anew every second while open.
+
+Inside tmux the viewer turns `allow-passthrough on` for its own pane and restores the old value on exit, also on
+TERM / HUP. On exit it deletes its images, each id by number (`d=A` skips virtual placements). `auto` never picks
+images in Konsole or WezTerm: they answer the probe but do not draw placeholder cells. Mouse movement does not
+redraw (an open popup would be re-rendered and re-sent for every movement event).
+
+Traffic (test `steady_state_traffic_*`, 140x30, two machines, full history, white-noise data = worst case, 10x20 px
+cells): everything as images 29.6 KiB/s; per-core strips as braille 6.3 KiB/s. (Braille v2 measured 18.6 KiB/s for
+the CPU popup on 12-14.) Bigger cells cost more (Ghostty here: 16x32). So `--cores auto|image|text`: over ssh
+(`SSH_CONNECTION` set) the per-core strips stay braille unless `--cores image`.
+
+Also: temperatures turn red from 95 °C (amber from 85 as before); zombie processes are one row ("3 zombies: bwrap,
+sh") instead of one row each.
+
+Window: `~/bin/netmon-window` opens Ghostty without title bar running the viewer with `--graphics kitty`. To drop the
+i3 border as well, the owner can add to the i3 config: `for_window [title="^netmon$"] border none`.
+
+Deploy: `deploy/deploy.sh` no longer installs or restarts the viewer on the Dell (it keeps v2, unwatched); it still
+updates the Dell's collector. The collector and the wire format did not change in v3.
+
+Verified headless 2026-12-27 (tmux 200x60, 120x50): `--graphics text` = the v2 look, SGR click opens the popup;
+`--graphics kitty` = placeholder cells where the graphs are, no braille, pane passthrough on while running and
+restored after `q` and after `kill -TERM`. 66 unit tests (`cargo +1.98.1 test -p bottom --no-default-features --lib
+netmon`). NOT verified here: how it looks. That needs the owner's eyes in Ghostty and Termux.
+
+### Colours (owner, 2026-12-27, after seeing v3 in Ghostty: "declutter, colour code smarter")
+
+- Every machine uses the SAME colour coding; machines are told apart by SATURATION: the Dell muted (0.45), comrade
+  normal (0.8), 1.0 kept for the Pixel (`MachineCfg::sat`, `default_machines()`). The Dell is no longer laser red.
+- History strips are coloured by LOAD, by height: teal up to 45 %, to amber at 72 %, to hot red from 95 %
+  (`raster::heat`, `Paint::Heat`). A pegged core glows red, an idle machine stays calm. Braille fallback: each cell
+  takes the load colour of its highest dot. Per-core numbers use the same scale. Popup graphs keep one flat colour
+  per series (the series have to stay distinguishable).
+- The machine colour (the scale's calm colour at the machine's saturation) is for the title and the frame only.
+  Labels are one neutral grey on every machine (the Dell's dark-red labels were unreadable); main values are white;
+  only abnormal values are coloured (amber / red).
+- Fill bars (RAM, zram, swap, VRAM) are thin, flat-coloured, on a faint track, amber from 90 %: they no longer merge
+  with each other or look like graphs. With pixel graphs on they are images (`raster::bar`), resent only when they
+  change; the text fallback is the old block bar in one flat colour.
+- Process rows under 1 % CPU with no GPU use and no flag are dimmed.
+- Traffic with these colours (same test as above): everything as images 32.0 KiB/s, per-core strips as text
+  6.9 KiB/s.
+- Backdrop: every cell has a true-black background (`BLACK`, RGB 0,0,0) instead of the terminal default (owner 2026-12-27, OLED); `netmon-window` also sets Ghostty's own background to black for the window padding.
+
+### Folding machines (spec part 2, built 2026-12-27)
+
+- Every machine's title carries a marker: `▾ name` open, `▸ name` folded. Click the title (or Tab to it and
+  Enter, or press the machine's number 1..9) to fold or open it. `Target::Fold`, `Ui::activate`.
+- A folded machine is ONE line at the top of the screen: name, CPU %, RAM %, hottest sensor, and "N flagged"
+  when processes are off (hogs, growing, spiking, stuck, zombies), or its offline text. Its graph block and
+  its process panel are not drawn, its images are deleted, and the open machines share the whole rest. The
+  first OPEN machine gets the big process panel.
+- Fold state is remembered by machine name in `$XDG_CONFIG_HOME/netmon/state` (else `~/.config/netmon/state`),
+  lines `folded <name>`, written on every change (`state.rs`). A machine named `pixel` always starts folded.
+- The collector connection of a folded machine stays up (its history keeps filling, so opening it shows full
+  graphs at once). The Pixel will differ: its collector runs only while its panel is open (part 4).
+
+### Process actions (spec part 3, built 2026-12-27)
+
+- Code: `viewer/src/netmon/procs.rs` (rows, selection, dialogs, jobs, keys, mouse); drawing in `draw.rs`
+  (`proc_table_in`, `draw_modal`). Per-panel state `Ui::panels`, open dialog `Ui::modal`.
+- A process panel takes the keys when it has the focus (click a row, or Tab to it) or is open as the big table:
+  up/down/PgUp/PgDn/Home/End select · Enter or a second click: detail · `k`: signal · `/`: filter (name,
+  command or pid) · `s`: next sort order · Esc: filter off, then selection off, then as before. `/` with nothing
+  focused goes to the first open machine. Clicking a column head (pid, command, cpu, mem, gpu) sorts by it,
+  again: back to the default order. Clicking the panel's frame still opens the big table.
+- The selection is a pid: it follows the process when the list reorders; when the process is gone it stays on
+  the same row. The list scrolls to keep it on screen.
+- Signal dialog: TERM first, KILL, INT, HUP, QUIT, STOP, CONT, USR1, USR2. Enter picks, then ONLY `y` sends.
+  Before sending, the pid must still carry the same name in the newest sample (pid reuse), else nothing is
+  sent. pid 0 and 1 are refused. A refusal's text (e.g. "Operation not permitted") is shown in the dialog.
+- How it is sent (`procs::where_for`): a machine whose collector address is an address of this host gets
+  `kill(2)` directly; the others `ssh -o BatchMode=yes -o ConnectTimeout=5 [-p PORT] TARGET kill -s SIG PID`,
+  on a thread. Targets compiled in for comrade, comintern and pixel; others as the 4th `--machine` field
+  (`NAME=HOST:PORT=#RRGGBB=USER@HOST[:PORT]`). No sudo. The collectors still take no commands.
+- Detail: user, state, threads, cpu, memory and growth, GPU, flags, and the full command line, read from
+  `/proc/PID/cmdline` (locally or over ssh) when the detail opens.
+- Reach: only the processes the collector sends (at most 80 per machine). Zombies are not selectable.
+- Checked for real 2026-12-27, headless: a busy test process on comrade killed with TERM (direct), one on the
+  Dell with KILL (over ssh), both gone afterwards.
+
+## Pixel panel (spec part 4, built 2026-12-27)
+
+The Pixel is the third default machine (`pixel`, load colours at full saturation). It has no collector
+service and no open port:
+
+- **On demand.** The panel starts folded on every start (`▸ pixel  not running · open it to start its
+  collector`). Opening it (key `3`, or click the line) makes the viewer run
+  `ssh -p 8022 system@100.69.13.12 'sudo -n ~/.local/bin/netmon-collector --stdout'` and read the samples from
+  that command's output (`client::Demand`). Folding the panel, quitting the viewer or losing the link ends the
+  ssh session; the collector then fails its next write (within a second) and exits. Checked live: collector
+  present on the phone while open, gone after fold, back after reopening, gone after `q`.
+- **No history backlog**: the graphs start when the panel opens, and start again after a fold
+  (`Machine::reset`).
+- **Root, like the phone's btop.** Read from the btop setup there (docs-consolidated/60-pixel-blazer.md,
+  "btop with GPU / TPU / zram"): `sudo btop`. Without root /proc shows 51 of ~675 processes. The GPU / TPU /
+  battery files themselves are readable without root (SELinux is permissive), the process list is not.
+- **Sources** (`collector/src/pixel.rs`, same files and maths as btop's `pixel-gpu-tpu-zram.patch`):
+  GPU load = growth of the summed `uid_time_in_state` (ms busy) over wall time, clock from devfreq
+  `cur_freq`, temperature from thermal zone `GPU` (reads -274000 while power-gated: last real value kept);
+  NPU load = growth of the summed `tpu_usage` (microseconds busy) over wall time, clock = the frequency
+  column that grew most, `on` = share of time the TPU power domain was on (`power/runtime_active_time`);
+  CPU temperature = thermal zone `BIG`; CPU name = `getprop ro.soc.model`; Tailscale traffic = `tun*`;
+  disk = `/data`; users = Android names (root, system, shell, the last part of an app's package name);
+  battery = `/sys/class/power_supply/battery` (charge, signed watts), shown in the title and on the folded
+  line, amber at 15 % and below.
+- **Wire format**: one optional field, `bat`, left out by machines without a battery, so the comrade and Dell
+  collectors and their lines are unchanged. GPU `vendor` gains `"pixel"`, `kind` gains `"GPU"` / `"NPU"`.
+- **Not shown** (btop has them): per-app GPU share, NPU inferences per second, zram algorithm and the
+  hardware-compressor counters.
+- **Process signals** on the phone go out as `system` over ssh, without sudo (as on the Dell): they reach
+  Termux's own processes, not root's or other apps'.
+- **Deploy**: `deploy/deploy-pixel.sh` cross-builds on comrade (`aarch64-linux-android`, NDK clang) and copies
+  the binary to Termux `~/.local/bin/netmon-collector`. Way back: delete that file.

@@ -2,7 +2,10 @@
 //! once per second and pushes one JSON line (netmon_proto::Snapshot) to every
 //! connected TCP client. No auth: bind it to the Tailscale IP only.
 //!
-//! Usage: netmon-collector [--bind ADDR:PORT] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]
+//! Usage: netmon-collector [--bind ADDR:PORT | --stdout] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]
+//!
+//! `--stdout`: no socket; every sample is written to stdout and the collector ends when nobody reads it any
+//! more. That is how the viewer runs it on the Pixel: over ssh, only while the Pixel's panel is open.
 //!
 //! The process table (the expensive part: kernel time in /proc/<pid>/stat) is
 //! refreshed every `--proc-every` samples (default 2, i.e. every 2 s); the last
@@ -17,6 +20,7 @@ mod gpu_intel;
 mod mem;
 mod netdisk;
 mod perf;
+mod pixel;
 mod procs;
 mod util;
 
@@ -149,6 +153,7 @@ fn main() {
     let mut interval_ms: u64 = 1000;
     let mut mounts: Vec<String> = Vec::new();
     let mut once = false;
+    let mut to_stdout = false;
     let mut proc_every: u64 = 2;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -157,9 +162,10 @@ fn main() {
             "--interval-ms" => interval_ms = args.next().and_then(|v| v.parse().ok()).expect("--interval-ms N"),
             "--mount" => mounts.push(args.next().expect("--mount PATH")),
             "--once" => once = true,
+            "--stdout" => to_stdout = true,
             "--proc-every" => proc_every = args.next().and_then(|v| v.parse::<u64>().ok()).expect("--proc-every N").max(1),
             "-h" | "--help" => {
-                println!("netmon-collector [--bind ADDR:PORT] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]");
+                println!("netmon-collector [--bind ADDR:PORT | --stdout] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]");
                 return;
             }
             other => {
@@ -169,7 +175,8 @@ fn main() {
         }
     }
     if mounts.is_empty() {
-        mounts.push("/".into());
+        // Android's / is a small read-only image; the storage that fills up is /data
+        mounts.push(if cfg!(target_os = "android") { "/data" } else { "/" }.into());
     }
     let host = read_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
 
@@ -180,6 +187,7 @@ fn main() {
     let cpu_energy = perf::Counter::open("power", "energy-pkg");
     let mut cpu_energy = cpu_energy;
     let mut gpus = find_gpus(&cpu_model);
+    let mut pixel = pixel::Pixel::probe();
     let mut procs = procs::ProcCollector::new();
     for (i, g) in gpus.iter().enumerate() {
         let pci = match g {
@@ -195,7 +203,7 @@ fn main() {
     let mut selfprev = (0u64, Instant::now());
 
     let shared = Arc::new((Mutex::new(Shared { seq: 0, line: Arc::new(String::new()), backlog: Default::default() }), Condvar::new()));
-    if !once {
+    if !once && !to_stdout {
         let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
             eprintln!("netmon-collector: cannot bind {bind}: {e}");
             std::process::exit(1);
@@ -250,6 +258,9 @@ fn main() {
                 }
             });
         }
+        if let Some(p) = pixel.as_mut() {
+            glist.extend(p.sample());
+        }
         let t3 = cpu_now();
         let (net, disk) = nd.sample();
         if profile {
@@ -294,6 +305,7 @@ fn main() {
             procs: plist,
             self_cpu,
             self_rss,
+            bat: pixel::read_battery(),
             bl: false,
         };
         let mut line = serde_json::to_string(&snap).unwrap_or_default();
@@ -308,6 +320,14 @@ fn main() {
             if !first {
                 print!("{line}");
                 return;
+            }
+        } else if to_stdout {
+            if !first {
+                // a reader that went away (the ssh session ended) ends the collector
+                let mut out = std::io::stdout().lock();
+                if out.write_all(line.as_bytes()).is_err() || out.flush().is_err() {
+                    return;
+                }
             }
         } else if !first {
             // the first sample has no deltas yet (CPU 0 %, rates 0): only publish from the second on

@@ -109,6 +109,9 @@ unicode-width = "0.2.2"
 
 # netmon fork: wire format of the netmon collectors.
 netmon-proto = { path = "../proto" }
+# netmon fork: kitty graphics (zlib + base64 for image data).
+base64 = "0.22.1"
+miniz_oxide = "0.8.9"
 
 # Used for logging. Mostly a debugging tool.
 fern = { version = "0.7.1", optional = true }

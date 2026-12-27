@@ -55,6 +55,8 @@ pub struct ProcCollector {
     hz: f64,
     page_kb: u64,
     users: HashMap<u32, String>,
+    /// Android only: app id -> short package name.
+    pkgs: Option<HashMap<u32, String>>,
     buf: Vec<u8>,
     path: String,
     last: std::time::Instant,
@@ -81,6 +83,7 @@ impl ProcCollector {
             hz: clk_tck(),
             page_kb: page_kb(),
             users: HashMap::new(),
+            pkgs: None,
             buf: Vec::with_capacity(8192),
             path: String::with_capacity(64),
             last: std::time::Instant::now(),
@@ -92,6 +95,7 @@ impl ProcCollector {
 
     fn load_users(&mut self) {
         self.users.clear();
+        self.pkgs = read_string("/data/system/packages.list").map(|s| crate::pixel::parse_packages(&s));
         if let Some(s) = read_string("/etc/passwd") {
             for l in s.lines() {
                 let f: Vec<&str> = l.split(':').collect();
@@ -436,7 +440,12 @@ impl ProcCollector {
             if st.user.is_none() {
                 use std::os::unix::fs::MetadataExt;
                 let uid = std::fs::metadata(format!("/proc/{}", p.pid)).map(|m| m.uid()).unwrap_or(u32::MAX);
-                st.user = Some(self.users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()));
+                st.user = Some(match (self.users.get(&uid), &self.pkgs) {
+                    (Some(u), _) => u.clone(),
+                    // Android: no passwd file, UIDs are apps
+                    (None, Some(pkgs)) if uid != u32::MAX => crate::pixel::android_user(uid, pkgs),
+                    _ => uid.to_string(),
+                });
             }
             p.cmd = st.cmd.clone().unwrap_or_default();
             p.user = st.user.clone().unwrap_or_default();

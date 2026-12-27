@@ -18,15 +18,27 @@ use ratatui::{
 };
 
 use super::fmt;
+use super::gfx::{Gfx, StripKey, raster};
 use super::model::{History, Machine, pct};
+use super::procs;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Cpu(usize),
     Gpu(usize, usize),
     Mem(usize),
     NetDisk(usize),
     Procs(usize),
+    /// A machine's title: folds the machine to one line, or opens it again.
+    Fold(usize),
+}
+
+impl Target {
+    pub fn machine(&self) -> usize {
+        match self {
+            Target::Cpu(m) | Target::Gpu(m, _) | Target::Mem(m) | Target::NetDisk(m) | Target::Procs(m) | Target::Fold(m) => *m,
+        }
+    }
 }
 
 /// Graph windows for +/- zoom, seconds (the history ring is 10 min).
@@ -40,9 +52,53 @@ pub struct Ui {
     pub hits: Vec<(Rect, Target)>,
     /// Zoom steps in from the full 10 min window (0 = 10 min).
     pub zoom_in: usize,
+    /// Pixel graphs (text mode by default: braille).
+    pub gfx: Gfx,
+    /// Keep the per-core strips braille even with pixel graphs on (over ssh: they are most of the traffic).
+    pub cores_as_text: bool,
+    /// Machines folded to one line (by index).
+    pub folded: std::collections::BTreeSet<usize>,
+    /// Process panels: selection, sort, filter (by machine).
+    pub panels: procs::Panels,
+    /// The open process dialog, if any.
+    pub modal: Option<procs::Modal>,
+    /// Where clicks on process rows and column heads go (filled while drawing).
+    pub proc_hits: procs::Hits,
 }
 
 impl Ui {
+    pub fn is_folded(&self, mi: usize) -> bool {
+        self.folded.contains(&mi)
+    }
+
+    pub fn toggle_fold(&mut self, mi: usize) {
+        if !self.folded.remove(&mi) {
+            self.folded.insert(mi);
+            // focus on something that is no longer drawn moves to the folded line
+            if self.focus.as_ref().is_some_and(|f| f.machine() == mi) {
+                self.focus = Some(Target::Fold(mi));
+            }
+        }
+    }
+
+    /// A click or Enter on `t`: closes an open graph; else a title folds its machine and a block opens its
+    /// graph. True when the fold state changed (and has to be saved).
+    pub fn activate(&mut self, t: Option<Target>) -> bool {
+        if self.expanded.take().is_some() {
+            return false;
+        }
+        match t {
+            Some(Target::Fold(mi)) => {
+                self.toggle_fold(mi);
+                true
+            }
+            other => {
+                self.expanded = other;
+                false
+            }
+        }
+    }
+
     pub fn hit(&self, x: u16, y: u16) -> Option<Target> {
         self.hits.iter().find(|(r, _)| r.contains(Position::new(x, y))).map(|(_, t)| t.clone())
     }
@@ -67,12 +123,26 @@ const AMBER: Color = Color::Rgb(0xff, 0xd2, 0x3f);
 const ORANGE: Color = Color::Rgb(0xff, 0x9f, 0x1a);
 const VIOLET: Color = Color::Rgb(0xb4, 0x8c, 0xff);
 const PINK: Color = Color::Rgb(0xff, 0x4f, 0xd8);
+const RED: Color = Color::Rgb(0xff, 0x3b, 0x30);
+/// The backdrop: true black (not the terminal's own background colour), for OLED screens.
+const BLACK: Color = Color::Rgb(0, 0, 0);
+/// Labels: the same on every machine, readable on black.
+const LABEL: Color = Color::Rgb(0x86, 0x86, 0x86);
+/// Process rows that are doing nothing.
+const IDLE: Color = Color::Rgb(0x6e, 0x6e, 0x6e);
+/// Behind the selected process row.
+const SEL: Color = Color::Rgb(0x30, 0x30, 0x30);
 
 fn rgb(c: Color) -> (f32, f32, f32) {
     match c {
         Color::Rgb(r, g, b) => (r as f32, g as f32, b as f32),
         _ => (200.0, 200.0, 200.0),
     }
+}
+
+fn rgb8(c: Color) -> (u8, u8, u8) {
+    let (r, g, b) = rgb(c);
+    (r.round().clamp(0.0, 255.0) as u8, g.round().clamp(0.0, 255.0) as u8, b.round().clamp(0.0, 255.0) as u8)
 }
 
 fn scale(c: Color, k: f32) -> Color {
@@ -89,13 +159,16 @@ struct Pal {
     text: Color,
     soft: Color,
     online: bool,
+    /// Saturation of this machine's load colours.
+    sat: f32,
 }
 
 fn pal(m: &Machine) -> Pal {
     if m.online() {
-        Pal { main: m.cfg.color, dim: scale(m.cfg.color, 0.55), faint: scale(m.cfg.color, 0.30), text: TEXT, soft: SOFT, online: true }
+        // the machine colour is for the title and the frame only; labels are neutral, values white
+        Pal { main: m.cfg.color, dim: LABEL, faint: scale(m.cfg.color, 0.38), text: TEXT, soft: SOFT, online: true, sat: m.cfg.sat }
     } else {
-        Pal { main: GREY, dim: scale(GREY, 0.8), faint: scale(GREY, 0.55), text: GREY, soft: scale(GREY, 0.8), online: false }
+        Pal { main: GREY, dim: scale(GREY, 0.8), faint: scale(GREY, 0.55), text: GREY, soft: scale(GREY, 0.8), online: false, sat: m.cfg.sat }
     }
 }
 
@@ -114,9 +187,35 @@ fn level(v: f32, max: f32, levels: usize) -> usize {
 }
 
 /// Draw `data` (newest sample at the right edge, two samples per cell) into `area`.
-fn strip(buf: &mut Buffer, area: Rect, data: Option<&VecDeque<f32>>, max: f32, p: Pal) {
+fn heat_c(t: f32, sat: f32) -> Color {
+    let (r, g, b) = raster::heat(t, sat);
+    Color::Rgb(r, g, b)
+}
+
+/// History strips are coloured by load (calm low, hot high) at the machine's saturation; grey when offline.
+fn strip_paint(p: Pal) -> raster::Paint {
+    if p.online { raster::Paint::Heat(p.sat) } else { raster::Paint::Flat(rgb8(p.dim)) }
+}
+
+/// A load figure (per-core %) in the colour of the load scale.
+fn load_style(v: f32, p: Pal) -> Style {
+    if !p.online {
+        return Style::default().fg(p.dim);
+    }
+    let st = Style::default().fg(heat_c(v / 100.0, p.sat));
+    if v >= 90.0 { st.add_modifier(Modifier::BOLD) } else { st }
+}
+
+/// With pixel graphs on, the strip is an image (`g`), and the braille below is only the fallback.
+#[allow(clippy::too_many_arguments)]
+fn strip(buf: &mut Buffer, area: Rect, data: Option<&VecDeque<f32>>, max: f32, p: Pal, g: &mut Gfx, key: &StripKey, total: u64) {
     if area.width == 0 || area.height == 0 {
         return;
+    }
+    if let Some(d) = data {
+        if g.strip(buf, area, key, d, total, max, strip_paint(p)) {
+            return;
+        }
     }
     let h = area.height as usize;
     let levels = 4 * h;
@@ -150,8 +249,9 @@ fn strip(buf: &mut Buffer, area: Rect, data: Option<&VecDeque<f32>>, max: f32, p
                 if bits == 0 {
                     cell.set_char(' ');
                 } else {
-                    let k = if h == 1 { 1.0 } else { 0.6 + 0.4 * (row as f32 / (h - 1) as f32) };
-                    let c = if p.online { scale(p.main, k) } else { p.dim };
+                    // load colour of the highest dot in this cell
+                    let top = ll.max(rl).min(base + 4);
+                    let c = if p.online { heat_c(top as f32 / levels as f32, p.sat) } else { p.dim };
                     cell.set_char(char::from_u32(0x2800 + bits as u32).unwrap_or(' ')).set_fg(c);
                 }
             }
@@ -160,10 +260,21 @@ fn strip(buf: &mut Buffer, area: Rect, data: Option<&VecDeque<f32>>, max: f32, p
 }
 
 /// Horizontal fill bar, left to right: empty = 0, full = 1 (eighth-cell resolution).
-fn bar(buf: &mut Buffer, area: Rect, frac: f32, p: Pal) {
+fn bar(buf: &mut Buffer, area: Rect, frac: f32, p: Pal, g: &mut Gfx, key: u64) {
     const EIGHTHS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let w = area.width as usize;
     if w == 0 || area.height == 0 {
+        return;
+    }
+    // one flat colour, so bars read as bars and not as more graph; amber when nearly full
+    let fill = if !p.online {
+        p.dim
+    } else if frac >= 0.9 {
+        AMBER
+    } else {
+        scale(p.main, 0.8)
+    };
+    if g.image(buf, Rect::new(area.x, area.y, area.width, 1), key, &mut |pw, ph| raster::bar(pw, ph, frac, rgb8(fill), rgb8(p.faint))) {
         return;
     }
     let f = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 } * w as f32;
@@ -179,8 +290,7 @@ fn bar(buf: &mut Buffer, area: Rect, frac: f32, p: Pal) {
     }
     for i in 0..w {
         let Some(cell) = buf.cell_mut(Position::new(area.x + i as u16, area.y)) else { continue };
-        let k = 0.55 + 0.45 * (i as f32 / (w.max(2) - 1) as f32);
-        let on = if p.online { scale(p.main, k) } else { p.dim };
+        let on = fill;
         if i < full {
             cell.set_char('█').set_fg(on);
         } else if i == full && rem > 0 {
@@ -223,16 +333,24 @@ impl Parts {
 /// What sits in the graph column of a labelled line.
 enum Viz<'a> {
     /// History strip of a series with its full-scale value.
-    Strip(Option<&'a VecDeque<f32>>, f32),
-    /// Fill bar, fraction 0..1.
-    Bar(f32),
+    Strip(Option<&'a VecDeque<f32>>, f32, StripKey, u64),
+    /// Fill bar, fraction 0..1, and its image key.
+    Bar(f32, u64),
+}
+
+/// Image key of a fill bar.
+fn bkey(mi: usize, label: &str, popup: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("bar", mi, label, popup).hash(&mut h);
+    h.finish()
 }
 
 const LABEL_W: u16 = 5;
 
 /// One labelled line (strip or bar, height h) with its value text. Returns its rect.
 #[allow(clippy::too_many_arguments)]
-fn viz_line(buf: &mut Buffer, area: Rect, label: &str, viz: Viz<'_>, rows: Vec<Parts>, p: Pal, focused: bool, vw_fixed: u16) -> Rect {
+fn viz_line(buf: &mut Buffer, area: Rect, label: &str, viz: Viz<'_>, rows: Vec<Parts>, p: Pal, focused: bool, vw_fixed: u16, g: &mut Gfx) -> Rect {
     let lw = LABEL_W.min(area.width);
     let lstyle = if focused {
         Style::default().fg(p.main).add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -248,8 +366,8 @@ fn viz_line(buf: &mut Buffer, area: Rect, label: &str, viz: Viz<'_>, rows: Vec<P
     let gx = area.x + lw + 1;
     let gw = area.width.saturating_sub(lw + 1 + vw + 1);
     match viz {
-        Viz::Strip(data, max) => strip(buf, Rect::new(gx, area.y, gw, area.height), data, max, p),
-        Viz::Bar(frac) => bar(buf, Rect::new(gx, area.y, gw, 1), frac, p),
+        Viz::Strip(data, max, key, total) => strip(buf, Rect::new(gx, area.y, gw, area.height), data, max, p, g, &key, total),
+        Viz::Bar(frac, key) => bar(buf, Rect::new(gx, area.y, gw, 1), frac, p, g, key),
     }
     let vx = gx + gw + 1;
     for (i, r) in rows.iter().enumerate().take(area.height as usize) {
@@ -265,7 +383,7 @@ fn value_width(rows: &[&Vec<Parts>], line_w: u16) -> u16 {
 }
 
 fn main_val(s: String, p: Pal) -> (String, Style) {
-    (s, Style::default().fg(p.main).add_modifier(Modifier::BOLD))
+    (s, Style::default().fg(p.text).add_modifier(Modifier::BOLD))
 }
 
 fn extra(s: String, p: Pal) -> (String, Style) {
@@ -273,7 +391,13 @@ fn extra(s: String, p: Pal) -> (String, Style) {
 }
 
 fn hot(v: f32, warn: f32, s: String, p: Pal) -> (String, Style) {
-    if p.online && v >= warn { (s, Style::default().fg(AMBER)) } else { extra(s, p) }
+    if p.online && v >= 95.0 {
+        (s, Style::default().fg(RED).add_modifier(Modifier::BOLD))
+    } else if p.online && v >= warn {
+        (s, Style::default().fg(AMBER))
+    } else {
+        extra(s, p)
+    }
 }
 
 /// Main value of a fill bar: amber when the pool is nearly full.
@@ -457,11 +581,12 @@ fn group_rows(s: Option<&Snapshot>, sh: u16, w: u16) -> u16 {
     2 + sh + core_rows(s.cpu.cores.len(), w.saturating_sub(2)) + gpus + 1 + mem + 1 + 1
 }
 
-fn title_line(m: &Machine, p: Pal) -> (Line<'static>, Line<'static>) {
+fn title_line(m: &Machine, p: Pal, focused: bool) -> (Line<'static>, Line<'static>) {
     let name = m.cfg.name.clone();
+    let rev = if focused { Modifier::REVERSED } else { Modifier::empty() };
     let mut spans = vec![ratatui::text::Span::styled(
-        format!(" {name} "),
-        Style::default().fg(if p.online { p.main } else { GREY }).add_modifier(Modifier::BOLD),
+        format!(" ▾ {name} "),
+        Style::default().fg(if p.online { p.main } else { GREY }).add_modifier(Modifier::BOLD | rev),
     )];
     let mut right = Vec::new();
     if p.online {
@@ -470,26 +595,110 @@ fn title_line(m: &Machine, p: Pal) -> (Line<'static>, Line<'static>) {
                 format!("{} · up {} ", s.cpu.name, fmt::uptime(s.up)),
                 Style::default().fg(p.dim),
             ));
+            if let Some(b) = &s.bat {
+                let (text, st) = bat_part(b, p);
+                spans.push(ratatui::text::Span::styled("· ", Style::default().fg(p.dim)));
+                spans.push(ratatui::text::Span::styled(format!("{text} "), st));
+            }
             right.push(ratatui::text::Span::styled(
                 format!(" collector {} {} ", fmt::pct(s.self_cpu), fmt::kib(s.self_rss)),
                 Style::default().fg(p.faint),
             ));
         }
     } else {
-        let when = match (m.last_seen, m.last_seen_wall) {
-            (Some(t), Some(w)) => {
-                let secs = t.elapsed().as_secs();
-                let hm = wall_hm(w);
-                format!("last seen {hm} ({} ago) · reconnecting ", fmt::ago(secs))
-            }
-            _ => "never seen · connecting ".into(),
-        };
-        spans.push(ratatui::text::Span::styled(when, Style::default().fg(GREY)));
+        spans.push(ratatui::text::Span::styled(offline_text(m), Style::default().fg(GREY)));
         if let Some(e) = &m.err {
             right.push(ratatui::text::Span::styled(format!(" {} ", fmt::trunc(e, 40)), Style::default().fg(scale(GREY, 0.8))));
         }
     }
     (Line::from(spans), Line::from(right).right_aligned())
+}
+
+/// Battery: charge, and the power going in (+) or out (-). Amber at 15 % and below unless charging.
+fn bat_part(b: &netmon_proto::Bat, p: Pal) -> (String, Style) {
+    let mut text = format!("bat {:.0}%", b.pct);
+    if let Some(w) = b.w.filter(|w| w.abs() >= 0.05) {
+        text.push_str(&if w.abs() >= 10.0 { format!(" {w:+.0}W") } else { format!(" {w:+.1}W") });
+    } else if b.chg {
+        text.push_str(" charging");
+    }
+    let st = if b.pct <= 15.0 && !b.chg { Style::default().fg(AMBER).add_modifier(Modifier::BOLD) } else { Style::default().fg(p.dim) };
+    (text, st)
+}
+
+fn offline_text(m: &Machine) -> String {
+    if m.cfg.on_demand.is_some() && m.last_seen.is_none() {
+        return "starting the collector there · it runs only while this panel is open ".into();
+    }
+    match (m.last_seen, m.last_seen_wall) {
+        (Some(t), Some(w)) => format!("last seen {} ({} ago) · reconnecting ", wall_hm(w), fmt::ago(t.elapsed().as_secs())),
+        _ => "never seen · connecting ".into(),
+    }
+}
+
+/// Hottest sensor of the machine (CPU and GPUs).
+fn hottest(s: &Snapshot) -> Option<f32> {
+    s.cpu.temp.into_iter().chain(s.gpus.iter().filter_map(|g| g.temp)).reduce(f32::max)
+}
+
+/// Processes that are off: hogs, growing, spiking, stuck, zombies. Plain GPU or media use is not trouble.
+fn flagged(s: &Snapshot) -> usize {
+    s.procs.iter().filter(|p| p.flags & (ABNORMAL | flag::CPU_HOG) != 0).count()
+}
+
+/// A folded machine: its name and vitals on one line. Click (or Enter on it) opens it again.
+fn draw_folded(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, ui: &mut Ui) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let p = pal(m);
+    let t = Target::Fold(mi);
+    let rev = if ui.focus.as_ref() == Some(&t) { Modifier::REVERSED } else { Modifier::empty() };
+    let buf = f.buffer_mut();
+    let end = area.x + area.width;
+    let mut x = area.x;
+    let mut put = |text: &str, st: Style| {
+        if x < end {
+            x = buf.set_stringn(x, area.y, text, (end - x) as usize, st).0;
+        }
+    };
+    put(&format!("▸ {}", m.cfg.name), Style::default().fg(if p.online { p.main } else { GREY }).add_modifier(Modifier::BOLD | rev));
+    let label = Style::default().fg(p.dim);
+    match (&m.snap, p.online) {
+        (Some(s), true) => {
+            put("  CPU ", label);
+            put(&fmt::pct(s.cpu.tot), load_style(s.cpu.tot, p));
+            put("  RAM ", label);
+            let ram = pct(s.mem.used, s.mem.total);
+            let (text, st) = fill_val(ram, fmt::pct(ram), p);
+            put(&text, st);
+            if let Some(temp) = hottest(s) {
+                let (text, st) = hot(temp, 85.0, format!("{temp:.0}°C"), p);
+                put("  ", label);
+                put(&text, st);
+            }
+            if let Some(b) = &s.bat {
+                let (text, st) = bat_part(b, p);
+                put("  ", label);
+                put(&text, st);
+            }
+            let n = flagged(s);
+            if n > 0 {
+                put("  ", label);
+                put(&format!("{n} flagged"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD));
+            }
+        }
+        // folded = its collector is not running at all
+        _ if m.cfg.on_demand.is_some() => {
+            put("  ", label);
+            put("not running · open it to start its collector", Style::default().fg(GREY));
+        }
+        _ => {
+            put("  ", label);
+            put(&offline_text(m), Style::default().fg(GREY));
+        }
+    }
+    ui.hits.push((area, t));
 }
 
 fn wall_hm(t: std::time::SystemTime) -> String {
@@ -500,8 +709,8 @@ fn wall_hm(t: std::time::SystemTime) -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-fn block(m: &Machine, p: Pal, width: u16) -> Block<'static> {
-    let (l, r) = title_line(m, p);
+fn block(m: &Machine, p: Pal, width: u16, focused: bool) -> Block<'static> {
+    let (l, r) = title_line(m, p, focused);
     let b = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -521,7 +730,10 @@ fn divider(buf: &mut Buffer, x: u16, y: u16, w: u16, label: &str, p: Pal, focuse
 }
 
 /// The per-core grid: "cN <strip> NN" cells, `cols` per row.
-fn core_grid(buf: &mut Buffer, x: u16, y: u16, w: u16, rows_avail: u16, s: &Snapshot, hist: &History, p: Pal) -> u16 {
+#[allow(clippy::too_many_arguments)]
+fn core_grid(buf: &mut Buffer, x: u16, y: u16, w: u16, rows_avail: u16, s: &Snapshot, hist: &History, p: Pal, g: &mut Gfx, mi: usize, as_text: bool) -> u16 {
+    let mut text_only = Gfx::text();
+    let g = if as_text { &mut text_only } else { g };
     let n = s.cpu.cores.len();
     if n == 0 {
         return 0;
@@ -541,8 +753,9 @@ fn core_grid(buf: &mut Buffer, x: u16, y: u16, w: u16, rows_avail: u16, s: &Snap
         let yy = y + row;
         buf.set_stringn(cx, yy, format!("c{i}"), lw, Style::default().fg(p.dim));
         let gw = this_w.saturating_sub(lw as u16 + 1 + 1 + 3);
-        strip(buf, Rect::new(cx + lw as u16 + 1, yy, gw, 1), hist.get(&format!("core{i}")), 100.0, p);
-        let st = if p.online && *c >= 90.0 { Style::default().fg(AMBER) } else { Style::default().fg(p.main) };
+        let series = format!("core{i}");
+        strip(buf, Rect::new(cx + lw as u16 + 1, yy, gw, 1), hist.get(&series), 100.0, p, g, &StripKey { machine: mi, series: series.clone() }, hist.total());
+        let st = load_style(*c, p);
         buf.set_stringn(cx + lw as u16 + 1 + gw + 1, yy, format!("{:>3.0}", c), 3, st);
     }
     rows.min(rows_avail)
@@ -550,9 +763,12 @@ fn core_grid(buf: &mut Buffer, x: u16, y: u16, w: u16, rows_avail: u16, s: &Snap
 
 fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui: &mut Ui) {
     let p = pal(m);
-    let b = block(m, p, area.width);
+    let fold = Target::Fold(mi);
+    let b = block(m, p, area.width, ui.focus.as_ref() == Some(&fold));
     let inner = b.inner(area);
     f.render_widget(b, area);
+    // the title row folds the machine
+    ui.hits.push((Rect::new(area.x, area.y, area.width, area.height.min(1)), fold));
     let buf = f.buffer_mut();
     let Some(s) = &m.snap else {
         buf.set_stringn(inner.x + 1, inner.y, format!("connecting to {} …", m.cfg.addr), inner.width as usize, Style::default().fg(GREY));
@@ -579,9 +795,9 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
     let cpu_top = y;
     let t = Target::Cpu(mi);
     if y + sh <= bottom {
-        viz_line(buf, Rect::new(x, y, w, sh), "CPU", Viz::Strip(m.hist.get("cpu"), 100.0), crow, p, focus.as_ref() == Some(&t), vw);
+        viz_line(buf, Rect::new(x, y, w, sh), "CPU", Viz::Strip(m.hist.get("cpu"), 100.0, StripKey { machine: mi, series: "cpu".into() }, m.hist.total()), crow, p, focus.as_ref() == Some(&t), vw, &mut ui.gfx);
         y += sh;
-        y += core_grid(buf, x, y, w, bottom.saturating_sub(y), s, &m.hist, p);
+        y += core_grid(buf, x, y, w, bottom.saturating_sub(y), s, &m.hist, p, &mut ui.gfx, mi, ui.cores_as_text);
         hits.push((Rect::new(x, cpu_top, w, y - cpu_top), t));
     }
     // 2./3. one block per GPU (dGPUs first, as the collector orders them)
@@ -597,11 +813,11 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
         let top = y;
         divider(buf, x, y, w, &format!("{} · {}", g.kind, g.name), p, focus.as_ref() == Some(&t));
         y += 1;
-        viz_line(buf, Rect::new(x, y, w, sh), "load", Viz::Strip(m.hist.get(&format!("gpu{gi}")), 100.0), rows, p, false, vw);
+        viz_line(buf, Rect::new(x, y, w, sh), "load", Viz::Strip(m.hist.get(&format!("gpu{gi}")), 100.0, StripKey { machine: mi, series: format!("gpu{gi}") }, m.hist.total()), rows, p, false, vw, &mut ui.gfx);
         y += sh;
         if let Some((frac, parts)) = vr {
             if y < bottom {
-                viz_line(buf, Rect::new(x, y, w, 1), "VRAM", Viz::Bar(frac), vec![parts], p, false, vw);
+                viz_line(buf, Rect::new(x, y, w, 1), "VRAM", Viz::Bar(frac, bkey(mi, &format!("vram{gi}"), false)), vec![parts], p, false, vw, &mut ui.gfx);
                 y += 1;
             }
         }
@@ -618,7 +834,7 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
         if y >= bottom {
             break;
         }
-        viz_line(buf, Rect::new(x, y, w, 1), &it.label, Viz::Bar(it.frac), vec![it.parts], p, false, vw);
+        viz_line(buf, Rect::new(x, y, w, 1), &it.label, Viz::Bar(it.frac, bkey(mi, &it.label, false)), vec![it.parts], p, false, vw, &mut ui.gfx);
         y += 1;
     }
     if y > mem_top {
@@ -645,14 +861,33 @@ fn draw_group(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, sh: u16, ui
 // ---------------------------------------------------------------------------
 // Processes
 
-fn gpu_sum(p: &Proc) -> (f32, f32) {
+pub(super) fn gpu_sum(p: &Proc) -> (f32, f32) {
     p.gpu.iter().fold((0.0, 0.0), |(g, m), x| (g + x.gfx, m + x.media + x.ve))
 }
 
 const ABNORMAL: u32 = flag::DSTATE | flag::ZOMBIE | flag::GROWING | flag::SPIKE | flag::MEM_HOG;
 
-fn sorted(procs: &[Proc]) -> Vec<&Proc> {
-    let mut v: Vec<&Proc> = procs.iter().collect();
+/// Zombies are not listed one by one: how many there are and whose (most frequent name first).
+fn zombies(procs: &[Proc]) -> Option<(usize, String)> {
+    let mut names: Vec<(&str, usize)> = Vec::new();
+    let mut n = 0;
+    for p in procs.iter().filter(|p| p.flags & flag::ZOMBIE != 0) {
+        n += 1;
+        match names.iter_mut().find(|(name, _)| *name == p.name.as_str()) {
+            Some(e) => e.1 += 1,
+            None => names.push((p.name.as_str(), 1)),
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    names.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    Some((n, names.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ")))
+}
+
+/// Everything but zombies (see `zombies`), abnormal ones first.
+pub(super) fn sorted(procs: &[Proc]) -> Vec<&Proc> {
+    let mut v: Vec<&Proc> = procs.iter().filter(|p| p.flags & flag::ZOMBIE == 0).collect();
     let key = |p: &Proc| {
         let (g, md) = gpu_sum(p);
         let pinned = (p.flags & ABNORMAL != 0) as u8;
@@ -715,17 +950,29 @@ fn draw_procs(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, big: bool, 
         .border_style(Style::default().fg(p.faint))
         .title_top(Line::styled(format!(" {} processes ", m.cfg.name), title_style))
         .title_top(Line::styled(format!(" {n} ", ), Style::default().fg(p.dim)).right_aligned());
-    if hint {
-        b = b.title_bottom(Line::styled(" click a block: graph · +/-: zoom · esc: close · tab/enter: keys · q: quit ", Style::default().fg(scale(SOFT, 0.7))).right_aligned());
+    if focus.as_ref() == Some(&t) {
+        b = b.title_bottom(Line::styled(" ↑↓ select · enter: detail · k: signal · /: filter · s: sort ", Style::default().fg(scale(SOFT, 0.7))).right_aligned());
+    } else if hint {
+        b = b.title_bottom(Line::styled(" title: fold · block: graph · +/- zoom · q quit ", Style::default().fg(scale(SOFT, 0.7))).right_aligned());
     }
     let inner = b.inner(area);
     f.render_widget(b, area);
     ui.hits.push((area, t));
     let Some(s) = &m.snap else { return };
-    proc_table(f.buffer_mut(), inner, s, p, big);
+    proc_table_in(f.buffer_mut(), inner, s, p, big, ui.panels.entry(mi).or_default(), &mut ui.proc_hits, mi);
 }
 
+#[cfg(test)]
 fn proc_table(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool) {
+    proc_table_in(buf, inner, s, p, big, &mut procs::Panel::default(), &mut Vec::new(), 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn proc_table_in(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool, panel: &mut procs::Panel, hits: &mut procs::Hits, mi: usize) {
+    use procs::SortBy;
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
     let w = inner.width as usize;
     let show_user = w >= 96;
     let show_grow = w >= 70;
@@ -735,12 +982,16 @@ fn proc_table(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool) {
     // fixed columns: mark 2, pid 8, st 2, cpu 6, mem 7, gpu 5, med 5, [grow 8], [user 9], [thr 5]
     let fixed = 2 + pid_w + 2 + 6 + 7 + 5 + 5 + if show_grow { 8 } else { 0 } + if show_user { 9 } else { 0 } + if show_thr { 5 } else { 0 };
     let name_w = w.saturating_sub(fixed).max(6);
+    let user_w = if show_user { 9 } else { 0 };
+    // the column the list is sorted by carries a mark; column heads are click targets
+    let lab = |name: &str, by: SortBy| if panel.sort == by { format!("{name}▾") } else { name.to_string() };
     let head = {
-        let mut h = if show_pid { format!("  {:>7} {:<nw$}", "pid", "command", nw = name_w) } else { format!("  {:<nw$}", "command", nw = name_w) };
+        let (pid, cmd) = (lab("pid", SortBy::Pid), lab("command", SortBy::Name));
+        let mut h = if show_pid { format!("  {pid:>7} {cmd:<nw$}", nw = name_w) } else { format!("  {cmd:<nw$}", nw = name_w) };
         if show_user {
             h.push_str(&format!(" {:<8}", "user"));
         }
-        h.push_str(&format!(" s {:>5} {:>6} {:>4} {:>4}", "cpu", "mem", "gpu", "med"));
+        h.push_str(&format!(" s {:>5} {:>6} {:>4} {:>4}", lab("cpu", SortBy::Cpu), lab("mem", SortBy::Mem), lab("gpu", SortBy::Gpu), "med"));
         if show_grow {
             h.push_str(&format!(" {:>7}", "grow/m"));
         }
@@ -750,10 +1001,40 @@ fn proc_table(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool) {
         h
     };
     buf.set_stringn(inner.x, inner.y, &head, w, Style::default().fg(p.dim));
-    let rows = inner.height.saturating_sub(1) as usize;
-    let visible = sorted(&s.procs).into_iter().filter(|pr| !(pr.rss == 0 && pr.cpu < 0.5 && pr.flags == 0));
-    for (i, pr) in visible.take(rows).enumerate() {
-        let y = inner.y + 1 + i as u16;
+    {
+        let nums = 2 + pid_w + name_w + user_w + 2;
+        let cols = [(2, pid_w, SortBy::Pid), (2 + pid_w, name_w, SortBy::Name), (nums, 6, SortBy::Cpu), (nums + 6, 7, SortBy::Mem), (nums + 13, 5, SortBy::Gpu)];
+        for (off, cw, by) in cols {
+            if cw > 0 && off < w {
+                hits.push((Rect::new(inner.x + off as u16, inner.y, cw.min(w - off) as u16, 1), mi, procs::Hit::Col(by)));
+            }
+        }
+    }
+    let mut rows = inner.height.saturating_sub(1) as usize;
+    let all = procs::rows(&s.procs, panel.sort, "").len();
+    let list = procs::rows(&s.procs, panel.sort, &panel.filter);
+    // the filter gets the last line
+    if (panel.typing || !panel.filter.is_empty()) && rows > 1 {
+        rows -= 1;
+        let y = inner.y + inner.height - 1;
+        let text = format!("/{}{}", panel.filter, if panel.typing { "▏" } else { "" });
+        let x = buf.set_stringn(inner.x, y, &text, w, Style::default().fg(if panel.typing { AMBER } else { p.text })).0;
+        if x < inner.x + inner.width {
+            buf.set_stringn(x, y, format!("  {} of {all}", list.len()), (inner.x + inner.width - x) as usize, Style::default().fg(p.dim));
+        }
+    }
+    let mut top = inner.y + 1;
+    if let (Some((n, names)), true) = (zombies(&s.procs), rows > 0) {
+        let st = Style::default().fg(if p.online { PINK } else { GREY });
+        buf.set_stringn(inner.x, top, "Z", 1, st.add_modifier(Modifier::REVERSED));
+        buf.set_stringn(inner.x + 2, top, fmt::trunc(&format!("{n} zombies: {names}"), w.saturating_sub(2)), w.saturating_sub(2), st);
+        top += 1;
+        rows -= 1;
+    }
+    panel.sync(&list);
+    panel.keep_visible(rows, list.len());
+    for (i, pr) in list.iter().copied().skip(panel.scroll).take(rows).enumerate() {
+        let y = top + i as u16;
         let (mark, st) = proc_style(pr, p);
         let (g, md) = gpu_sum(pr);
         let cmd = if pr.cmd.is_empty() { format!("[{}]", pr.name) } else { pr.cmd.clone() };
@@ -775,13 +1056,26 @@ fn proc_table(buf: &mut Buffer, inner: Rect, s: &Snapshot, p: Pal, big: bool) {
             line.push_str(&format!(" {:>4}", pr.thr));
         }
         // whole row in the poke-out style; normal rows: text, with cpu-heavy numbers in the machine colour
-        let row_style = if mark.trim().is_empty() { Style::default().fg(if p.online { p.text } else { GREY }) } else { st };
+        let idle = pr.cpu < 1.0 && pr.gpu.is_empty();
+        let plain = if !p.online {
+            GREY
+        } else if idle {
+            IDLE
+        } else {
+            p.text
+        };
+        let row_style = if mark.trim().is_empty() { Style::default().fg(plain) } else { st };
         buf.set_stringn(inner.x, y, &line, w, row_style);
         if mark.trim().is_empty() && p.online && pr.cpu >= 25.0 {
             // tint the cpu column
             let off = 2 + pid_w + name_w + if show_user { 9 } else { 0 } + 3;
             buf.set_stringn(inner.x + off as u16, y, format!("{:>5}", cpu), 6, Style::default().fg(p.main));
         }
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        if panel.sel == Some(pr.pid) {
+            buf.set_style(row, Style::default().bg(SEL).add_modifier(Modifier::BOLD));
+        }
+        hits.push((row, mi, procs::Hit::Row(pr.pid)));
     }
 }
 
@@ -851,6 +1145,46 @@ fn columns(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window
     out
 }
 
+/// Points of one series for a pixel graph `w_px` wide: x by time over the window (now = right edge), value /
+/// ymax. Samples more than 2.5 s apart are not joined (a NaN point sits between them).
+fn plot_points(times: &VecDeque<Instant>, data: &VecDeque<f32>, now: Instant, window: f32, ymax: f32, w_px: usize) -> Vec<(f32, f32)> {
+    let n = times.len().min(data.len());
+    let (ot, od) = (times.len() - n, data.len() - n);
+    let w = w_px as f32;
+    let age = |i: usize| now.saturating_duration_since(times[ot + i]).as_secs_f32();
+    let val = |i: usize| if ymax > 0.0 { (data[od + i] / ymax).clamp(0.0, 1.0) } else { 0.0 };
+    let x_of = |a: f32| (window - a) / window * w;
+    let Some(first) = (0..n).find(|i| age(*i) <= window) else { return Vec::new() };
+    let mut out = Vec::with_capacity(n - first + 3);
+    if first > 0 {
+        // where the line from the sample just outside the window crosses the left edge
+        let (a0, a1) = (age(first - 1), age(first));
+        if a0 - a1 <= 2.5 && a0 > a1 {
+            let f = (a0 - window) / (a0 - a1);
+            out.push((0.0, val(first - 1) + (val(first) - val(first - 1)) * f));
+        }
+    }
+    let mut prev: Option<(f32, f32)> = None; // (age, x)
+    for i in first..n {
+        let a = age(i);
+        let x = x_of(a);
+        if let Some((pa, px)) = prev {
+            if pa - a > 2.5 {
+                out.push(((px + x) / 2.0, f32::NAN));
+            }
+        }
+        out.push((x, val(i)));
+        prev = Some((a, x));
+    }
+    // the newest sample is less than one interval old: hold it up to "now"
+    if let Some((a, x)) = prev {
+        if a <= 2.5 && x < w {
+            out.push((w, val(n - 1)));
+        }
+    }
+    out
+}
+
 fn window_label(secs: f32) -> String {
     if secs < 60.0 { format!("{secs:.0}s") } else { format!("{:.0}m", secs / 60.0) }
 }
@@ -858,7 +1192,7 @@ fn window_label(secs: f32) -> String {
 #[allow(clippy::too_many_arguments)]
 fn tgraph(
     buf: &mut Buffer, area: Rect, title: String, hist: &History, series: &[GSeries<'_>], ymax: f32, yfmt: &dyn Fn(f32) -> String,
-    window: f32, kind: GKind, p: Pal,
+    window: f32, kind: GKind, p: Pal, g: &mut Gfx, key: u64,
 ) {
     let b = Block::default()
         .borders(Borders::ALL)
@@ -895,81 +1229,107 @@ fn tgraph(
     let ml = format!("-{}", window_label(window / 2.0));
     buf.set_stringn(plot.x + (pw as u16 / 2).saturating_sub(fmt::width(&ml) as u16 / 2), xl_y, &ml, pw, st);
     buf.set_stringn(plot.x + pw as u16 - 3, xl_y, "now", 3, st);
-    // braille grid: (bits, colour, bold) per cell, row 0 = top
-    let mut grid: Vec<(u8, Color, bool)> = vec![(0, Color::Reset, false); pw * ph];
-    let levels = ph * 4;
-    let now = Instant::now();
-    let dcols = pw * 2;
-    let order: Vec<usize> = match kind {
-        GKind::Filled => (0..series.len()).collect(),
-        // lines: the first series (e.g. the total) is drawn last = on top
-        GKind::Lines => (0..series.len()).rev().collect(),
+    // pixel graph: one image over the plot area; the braille below is the fallback
+    let drawn = {
+        let now = Instant::now();
+        let empty = VecDeque::new();
+        g.image(buf, plot, key, &mut |w, h| {
+            let order: Vec<usize> = match kind {
+                GKind::Filled => (0..series.len()).collect(),
+                GKind::Lines => (0..series.len()).rev().collect(),
+            };
+            let ss: Vec<raster::Series> = order
+                .into_iter()
+                .map(|si| {
+                    let s = &series[si];
+                    raster::Series {
+                        pts: plot_points(&hist.times, s.data.unwrap_or(&empty), now, window, ymax, w),
+                        paint: raster::Paint::Flat(rgb8(if p.online { s.color } else { p.dim })),
+                        filled: kind == GKind::Filled,
+                        bold: s.bold,
+                    }
+                })
+                .collect();
+            raster::plot(w, h, &ss, true)
+        })
     };
-    let empty = VecDeque::new();
-    for si in order {
-        let s = &series[si];
-        let col = columns(&hist.times, s.data.unwrap_or(&empty), now, window, dcols);
-        let mut cell_bits: Vec<u8> = vec![0; pw * ph];
-        match kind {
-            GKind::Filled => {
-                for (c, v) in col.iter().enumerate() {
-                    let Some(v) = v else { continue };
-                    let lv = level(*v, ymax, levels);
-                    let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
-                    for d in 0..lv {
-                        let (row_b, k) = (d / 4, d % 4);
-                        cell_bits[(ph - 1 - row_b) * pw + c / 2] |= bits[k];
+    if !drawn {
+        // braille grid: (bits, colour, bold) per cell, row 0 = top
+        let mut grid: Vec<(u8, Color, bool)> = vec![(0, Color::Reset, false); pw * ph];
+        let levels = ph * 4;
+        let now = Instant::now();
+        let dcols = pw * 2;
+        let order: Vec<usize> = match kind {
+            GKind::Filled => (0..series.len()).collect(),
+            // lines: the first series (e.g. the total) is drawn last = on top
+            GKind::Lines => (0..series.len()).rev().collect(),
+        };
+        let empty = VecDeque::new();
+        for si in order {
+            let s = &series[si];
+            let col = columns(&hist.times, s.data.unwrap_or(&empty), now, window, dcols);
+            let mut cell_bits: Vec<u8> = vec![0; pw * ph];
+            match kind {
+                GKind::Filled => {
+                    for (c, v) in col.iter().enumerate() {
+                        let Some(v) = v else { continue };
+                        let lv = level(*v, ymax, levels);
+                        let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
+                        for d in 0..lv {
+                            let (row_b, k) = (d / 4, d % 4);
+                            cell_bits[(ph - 1 - row_b) * pw + c / 2] |= bits[k];
+                        }
+                    }
+                }
+                GKind::Lines => {
+                    let mut prev: Option<usize> = None;
+                    for (c, v) in col.iter().enumerate() {
+                        let Some(v) = v else {
+                            prev = None;
+                            continue;
+                        };
+                        let r = ((v.max(0.0) / ymax * (levels - 1) as f32).round() as usize).min(levels - 1);
+                        let (lo, hi) = match prev {
+                            Some(pr) if pr < r => (pr + 1, r),
+                            Some(pr) if pr > r => (r, pr - 1),
+                            _ => (r, r),
+                        };
+                        let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
+                        for d in lo..=hi {
+                            cell_bits[(ph - 1 - d / 4) * pw + c / 2] |= bits[d % 4];
+                        }
+                        prev = Some(r);
                     }
                 }
             }
-            GKind::Lines => {
-                let mut prev: Option<usize> = None;
-                for (c, v) in col.iter().enumerate() {
-                    let Some(v) = v else {
-                        prev = None;
-                        continue;
-                    };
-                    let r = ((v.max(0.0) / ymax * (levels - 1) as f32).round() as usize).min(levels - 1);
-                    let (lo, hi) = match prev {
-                        Some(pr) if pr < r => (pr + 1, r),
-                        Some(pr) if pr > r => (r, pr - 1),
-                        _ => (r, r),
-                    };
-                    let bits = if c % 2 == 0 { &LEFT } else { &RIGHT };
-                    for d in lo..=hi {
-                        cell_bits[(ph - 1 - d / 4) * pw + c / 2] |= bits[d % 4];
-                    }
-                    prev = Some(r);
+            for (i, b) in cell_bits.iter().enumerate() {
+                if *b == 0 {
+                    continue;
                 }
+                let row_from_bottom = ph - 1 - i / pw;
+                let color = if !p.online {
+                    p.dim
+                } else if kind == GKind::Filled {
+                    scale(s.color, 0.5 + 0.5 * row_from_bottom as f32 / (ph.max(2) - 1) as f32)
+                } else {
+                    s.color
+                };
+                let g = &mut grid[i];
+                g.0 |= b;
+                g.1 = color;
+                g.2 = s.bold;
             }
         }
-        for (i, b) in cell_bits.iter().enumerate() {
-            if *b == 0 {
+        for (i, (bits, color, bold)) in grid.iter().enumerate() {
+            if *bits == 0 {
                 continue;
             }
-            let row_from_bottom = ph - 1 - i / pw;
-            let color = if !p.online {
-                p.dim
-            } else if kind == GKind::Filled {
-                scale(s.color, 0.5 + 0.5 * row_from_bottom as f32 / (ph.max(2) - 1) as f32)
-            } else {
-                s.color
-            };
-            let g = &mut grid[i];
-            g.0 |= b;
-            g.1 = color;
-            g.2 = s.bold;
-        }
-    }
-    for (i, (bits, color, bold)) in grid.iter().enumerate() {
-        if *bits == 0 {
-            continue;
-        }
-        let (x, y) = (plot.x + (i % pw) as u16, plot.y + (i / pw) as u16);
-        if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
-            cell.set_char(char::from_u32(0x2800 + *bits as u32).unwrap_or(' ')).set_fg(*color);
-            if *bold {
-                cell.modifier.insert(Modifier::BOLD);
+            let (x, y) = (plot.x + (i % pw) as u16, plot.y + (i / pw) as u16);
+            if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+                cell.set_char(char::from_u32(0x2800 + *bits as u32).unwrap_or(' ')).set_fg(*color);
+                if *bold {
+                    cell.modifier.insert(Modifier::BOLD);
+                }
             }
         }
     }
@@ -1034,12 +1394,18 @@ fn split(area: Rect, bottom_h: u16) -> (Rect, Rect) {
     (Rect::new(area.x, area.y, area.width, gh), Rect::new(area.x, area.y + gh, area.width, area.height - gh))
 }
 
-pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32) {
+pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32, gfx: &mut Gfx, panels: &mut procs::Panels, hits: &mut procs::Hits) {
+    // one image per graph of the popup
+    let gkey = |n: u64| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (t, n).hash(&mut h);
+        h.finish()
+    };
     let area = popup_area(f.area());
     f.render_widget(Clear, area);
-    let mi = match t {
-        Target::Cpu(m) | Target::Gpu(m, _) | Target::Mem(m) | Target::NetDisk(m) | Target::Procs(m) => *m,
-    };
+    f.buffer_mut().set_style(area, Style::default().bg(BLACK));
+    let mi = t.machine();
     let m = &ms[mi];
     let p = pal(m);
     let Some(s) = &m.snap else { return };
@@ -1072,12 +1438,12 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                 title.push_str(&format!(" · {w:.0}W"));
             }
             title.push_str(&format!(" · load {:.1} {:.1} {:.1} ", s.load[0], s.load[1], s.load[2]));
-            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Lines, p);
+            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Lines, p, gfx, gkey(0));
             if has_temp {
                 let tmax = max_of(h.get("cpu.temp")).max(100.0);
                 let tv = s.cpu.temp.map_or("--".into(), |t| format!("{t:.0}°C"));
                 let ts = [GSeries { name: "temp".into(), data: h.get("cpu.temp"), color: AMBER, bold: false, val: tv }];
-                tgraph(f.buffer_mut(), ta, " CPU temperature ".into(), h, &ts, tmax, &|v| format!("{v:.0}°C"), window, GKind::Filled, p);
+                tgraph(f.buffer_mut(), ta, " CPU temperature ".into(), h, &ts, tmax, &|v| format!("{v:.0}°C"), window, GKind::Filled, p, gfx, gkey(1));
             }
         }
         Target::Gpu(_, gi) => {
@@ -1098,7 +1464,7 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                 series.push(GSeries { name: e.clone(), data: h.get(&format!("gpu{gi}.{e}")), color: PALETTE2[k % PALETTE2.len()], bold: false, val: fmt::pct(*v) });
             }
             let title = format!(" {name} {} · {} · {} ", g.kind, g.name, g.pci);
-            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Filled, p);
+            tgraph(f.buffer_mut(), ga, title, h, &series, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(2));
             // VRAM (own graph)
             if let (Some(u), Some(tot)) = (g.vram_used, g.vram_total) {
                 let mut vs = vec![GSeries {
@@ -1111,12 +1477,12 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                 if let (Some(gu), Some(gt)) = (g.gtt_used, g.gtt_total) {
                     vs.push(GSeries { name: "GTT".into(), data: h.get(&format!("gpu{gi}.gtt")), color: VIOLET, bold: false, val: format!("{} {}/{}", fmt::pct(pct(gu, gt)), fmt::kib(gu), fmt::kib(gt)) });
                 }
-                tgraph(f.buffer_mut(), va, " VRAM ".into(), h, &vs, 100.0, &pct_fmt, window, GKind::Filled, p);
+                tgraph(f.buffer_mut(), va, " VRAM ".into(), h, &vs, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(3));
             } else if let Some(u) = g.sys_used {
                 let key = format!("gpu{gi}.vram_kib");
                 let ymax = (max_of(h.get(&key)) * 1.25).max(64.0 * 1024.0);
                 let vs = [GSeries { name: "client mem".into(), data: h.get(&key), color: p.main, bold: true, val: format!("{} (shared RAM)", fmt::kib(u)) }];
-                tgraph(f.buffer_mut(), va, " VRAM · client memory in shared RAM ".into(), h, &vs, ymax, &|v| fmt::kib(v as u64), window, GKind::Filled, p);
+                tgraph(f.buffer_mut(), va, " VRAM · client memory in shared RAM ".into(), h, &vs, ymax, &|v| fmt::kib(v as u64), window, GKind::Filled, p, gfx, gkey(4));
             }
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint)).title_top(Line::styled(" details · GPU clients (DRM fdinfo) ", Style::default().fg(p.dim)));
             let inner = b.inner(da);
@@ -1186,7 +1552,7 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                     val: it.parts.0.first().map(|x| x.0.clone()).unwrap_or_default(),
                 })
                 .collect();
-            tgraph(f.buffer_mut(), ga, format!(" {name} memory (% of each pool; zram = stored / disksize, zswap = % of RAM) "), h, &series, 100.0, &pct_fmt, window, GKind::Filled, p);
+            tgraph(f.buffer_mut(), ga, format!(" {name} memory (% of each pool; zram = stored / disksize, zswap = % of RAM) "), h, &series, 100.0, &pct_fmt, window, GKind::Filled, p, gfx, gkey(5));
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
@@ -1195,7 +1561,7 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                 if k as u16 >= inner.height {
                     break;
                 }
-                viz_line(buf, Rect::new(inner.x, inner.y + k as u16, inner.width, 1), &it.label, Viz::Bar(it.frac), vec![it.parts], p, false, 0);
+                viz_line(buf, Rect::new(inner.x, inner.y + k as u16, inner.width, 1), &it.label, Viz::Bar(it.frac, bkey(mi, &it.label, true)), vec![it.parts], p, false, 0, gfx);
             }
         }
         Target::NetDisk(_) => {
@@ -1213,13 +1579,14 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                     val: format!("{}/s", fmt::rate(*now)),
                 })
                 .collect();
-            tgraph(f.buffer_mut(), ga, format!(" {name} network + disks "), h, &series, maxv, &|v| format!("{}/s", fmt::rate(v as u64)), window, GKind::Filled, p);
+            tgraph(f.buffer_mut(), ga, format!(" {name} network + disks "), h, &series, maxv, &|v| format!("{}/s", fmt::rate(v as u64)), window, GKind::Filled, p, gfx, gkey(6));
             let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(p.faint));
             let inner = b.inner(da);
             f.render_widget(b, da);
             let buf = f.buffer_mut();
             netdisk_parts(s, p).fit(inner.width as usize).draw(buf, inner.x, inner.y, inner.width);
         }
+        Target::Fold(_) => {}
         Target::Procs(_) => {
             let b = Block::default()
                 .borders(Borders::ALL)
@@ -1227,10 +1594,11 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
                 .border_style(Style::default().fg(p.dim))
                 .title_top(Line::styled(format!(" {name} processes · {} total · top {} sent ", s.np, s.procs.len()), Style::default().fg(p.main).add_modifier(Modifier::BOLD)))
                 .title_top(Line::styled(" Esc to go back ", Style::default().fg(p.main)).right_aligned())
-                .title_bottom(Line::styled(" ! cpu hog  M mem hog  ▲ growing  ↑ spike  ● GPU  ◆ media  D/Z ", Style::default().fg(p.dim)));
+                .title_bottom(Line::styled(" ! cpu hog  M mem hog  ▲ growing  ↑ spike  ● GPU  ◆ media  D/Z ", Style::default().fg(p.dim)))
+                .title_bottom(Line::styled(" ↑↓ select · enter: detail · k: signal · /: filter · s: sort ", Style::default().fg(p.dim)).right_aligned());
             let inner = b.inner(area);
             f.render_widget(b, area);
-            proc_table(f.buffer_mut(), inner, s, p, true);
+            proc_table_in(f.buffer_mut(), inner, s, p, true, panels.entry(mi).or_default(), hits, mi);
         }
     }
 }
@@ -1238,66 +1606,910 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32)
 // ---------------------------------------------------------------------------
 
 pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
-    let full = f.area();
+    let screen = f.area();
     ui.hits.clear();
-    let n = ms.len().max(1) as u16;
+    ui.proc_hits.clear();
+    ui.gfx.begin_frame();
+    // true black behind everything; images have a transparent background, so it shows through them too
+    f.buffer_mut().set_style(screen, Style::default().bg(BLACK));
+    // folded machines: one line each at the top; the open ones share the rest
+    let mut top = screen.y;
+    for (i, m) in ms.iter().enumerate() {
+        if ui.is_folded(i) && top < screen.y + screen.height {
+            draw_folded(f, Rect::new(screen.x, top, screen.width, 1), i, m, ui);
+            top += 1;
+        }
+    }
+    let full = Rect::new(screen.x, top, screen.width, (screen.y + screen.height).saturating_sub(top));
+    let open: Vec<usize> = (0..ms.len()).filter(|i| !ui.is_folded(*i)).collect();
+    if !open.is_empty() && full.height > 0 && full.width > 0 {
+        draw_open(f, full, ms, &open, ui);
+    }
+    if let Some(t) = ui.expanded.clone() {
+        // only the popup's own rows can be clicked while it is open
+        ui.proc_hits.clear();
+        draw_expanded(f, ms, &t, ui.window(), &mut ui.gfx, &mut ui.panels, &mut ui.proc_hits);
+    }
+    draw_modal(f, ms, ui);
+}
+
+/// The open machines (`open` = their indices) in `full`: side by side when wide, stacked when narrow. The
+/// first open machine gets the big process panel.
+fn draw_open(f: &mut Frame<'_>, full: Rect, ms: &[Machine], open: &[usize], ui: &mut Ui) {
+    let n = open.len() as u16;
+    let last = open.len() - 1;
     // Side by side when wide, or when stacking would leave too few process rows.
-    let stacked_need: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 1, full.width)).sum();
+    let stacked_need: u16 = open.iter().map(|i| group_rows(ms[*i].snap.as_ref(), 1, full.width)).sum();
     let wide = n > 1 && (full.width >= 100 || (full.width >= 72 && full.height < stacked_need + 14));
     if wide {
         // columns: the first machine (big) gets 3 parts, the others 2
         let total_w = 3 + 2 * (n - 1);
-        let mut widths = Vec::with_capacity(ms.len());
+        let mut widths = Vec::with_capacity(open.len());
         let mut used = 0;
-        for i in 0..ms.len() {
-            let w = if i + 1 == ms.len() { full.width - used } else { full.width * if i == 0 { 3 } else { 2 } / total_w };
+        for k in 0..open.len() {
+            let w = if k == last { full.width - used } else { full.width * if k == 0 { 3 } else { 2 } / total_w };
             widths.push(w);
             used += w;
         }
-        let rows2: u16 = ms.iter().zip(&widths).map(|(m, w)| group_rows(m.snap.as_ref(), 2, *w)).max().unwrap_or(4);
+        let rows2: u16 = open.iter().zip(&widths).map(|(i, w)| group_rows(ms[*i].snap.as_ref(), 2, *w)).max().unwrap_or(4);
         let sh = if full.height >= rows2 + 12 { 2 } else { 1 };
-        let top_h = ms.iter().zip(&widths).map(|(m, w)| group_rows(m.snap.as_ref(), sh, *w)).max().unwrap_or(4).min(full.height);
+        let top_h = open.iter().zip(&widths).map(|(i, w)| group_rows(ms[*i].snap.as_ref(), sh, *w)).max().unwrap_or(4).min(full.height);
         let mut x = full.x;
-        for (i, m) in ms.iter().enumerate() {
-            let w = widths[i];
+        for (k, &i) in open.iter().enumerate() {
+            let w = widths[k];
             let col = Rect::new(x, full.y, w, full.height);
-            let top = Rect::new(col.x, col.y, col.width, top_h);
-            draw_group(f, top, i, m, sh, ui);
+            draw_group(f, Rect::new(col.x, col.y, col.width, top_h), i, &ms[i], sh, ui);
             let pr = Rect::new(col.x, col.y + top_h, col.width, col.height.saturating_sub(top_h));
             if pr.height >= 3 {
-                draw_procs(f, pr, i, m, i == 0, ui, i + 1 == ms.len());
+                draw_procs(f, pr, i, &ms[i], k == 0, ui, k == last);
             }
             x += w;
         }
     } else {
-        // stacked: all groups, then process panels (first machine gets 2/3 of the rest)
-        let need2: u16 = ms.iter().map(|m| group_rows(m.snap.as_ref(), 2, full.width)).sum();
+        // stacked: all groups, then process panels (the first open machine gets 2/3 of the rest)
+        let need2: u16 = open.iter().map(|i| group_rows(ms[*i].snap.as_ref(), 2, full.width)).sum();
         let sh = if full.height >= need2 + 16 { 2 } else { 1 };
         let mut y = full.y;
-        for (i, m) in ms.iter().enumerate() {
-            let h = group_rows(m.snap.as_ref(), sh, full.width).min((full.y + full.height).saturating_sub(y));
+        for &i in open {
+            let h = group_rows(ms[i].snap.as_ref(), sh, full.width).min((full.y + full.height).saturating_sub(y));
             if h == 0 {
                 break;
             }
-            draw_group(f, Rect::new(full.x, y, full.width, h), i, m, sh, ui);
+            draw_group(f, Rect::new(full.x, y, full.width, h), i, &ms[i], sh, ui);
             y += h;
         }
         let rest = (full.y + full.height).saturating_sub(y);
         if rest >= 3 {
-            let big = if ms.len() > 1 { (rest * 2 / 3).max(3) } else { rest };
-            draw_procs(f, Rect::new(full.x, y, full.width, big), 0, &ms[0], true, ui, ms.len() == 1);
+            let big = if open.len() > 1 { (rest * 2 / 3).max(3) } else { rest };
+            draw_procs(f, Rect::new(full.x, y, full.width, big), open[0], &ms[open[0]], true, ui, open.len() == 1);
             let mut yy = y + big;
-            let others = ms.len().saturating_sub(1) as u16;
-            for (i, m) in ms.iter().enumerate().skip(1) {
-                let h = if i + 1 == ms.len() { (full.y + full.height).saturating_sub(yy) } else { (rest - big) / others };
+            let others = (open.len() - 1) as u16;
+            for (k, &i) in open.iter().enumerate().skip(1) {
+                let h = if k == last { (full.y + full.height).saturating_sub(yy) } else { (rest - big) / others };
                 if h >= 3 {
-                    draw_procs(f, Rect::new(full.x, yy, full.width, h), i, m, false, ui, i + 1 == ms.len());
+                    draw_procs(f, Rect::new(full.x, yy, full.width, h), i, &ms[i], false, ui, k == last);
                 }
                 yy += h;
             }
         }
     }
-    if let Some(t) = ui.expanded.clone() {
-        draw_expanded(f, ms, &t, ui.window());
+}
+
+// ---------------------------------------------------------------------------
+// Process dialogs
+
+/// A box of at most `w` x `h` in the middle of `screen`.
+fn centered(screen: Rect, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(screen.width), h.min(screen.height));
+    Rect::new(screen.x + (screen.width - w) / 2, screen.y + (screen.height - h) / 2, w, h)
+}
+
+fn state_name(st: char) -> &'static str {
+    match st {
+        'R' => "running",
+        'S' => "sleeping",
+        'D' => "uninterruptible (waiting on I/O)",
+        'Z' => "zombie",
+        'T' | 't' => "stopped",
+        'I' => "idle",
+        _ => "",
+    }
+}
+
+fn flag_names(f: u32) -> String {
+    let all = [
+        (flag::CPU_HOG, "cpu hog"),
+        (flag::MEM_HOG, "mem hog"),
+        (flag::GROWING, "growing"),
+        (flag::SPIKE, "spike"),
+        (flag::GPU, "GPU"),
+        (flag::MEDIA, "media"),
+        (flag::DSTATE, "stuck"),
+        (flag::ZOMBIE, "zombie"),
+    ];
+    all.iter().filter(|(bit, _)| f & bit != 0).map(|(_, n)| *n).collect::<Vec<_>>().join(", ")
+}
+
+fn draw_modal(f: &mut Frame<'_>, ms: &[Machine], ui: &Ui) {
+    let Some(modal) = &ui.modal else { return };
+    let screen = f.area();
+    let (mi, pid) = match modal {
+        procs::Modal::Detail { mi, pid, .. } | procs::Modal::Kill { mi, pid, .. } => (*mi, *pid),
+    };
+    let Some(m) = ms.get(mi) else { return };
+    let p = pal(m);
+    let pr = m.snap.as_ref().and_then(|s| s.procs.iter().find(|x| x.pid == pid));
+    let label = Style::default().fg(p.dim);
+    let value = Style::default().fg(p.text);
+    // (text, style) lines, the title, and the key line
+    let mut lines: Vec<(String, Style)> = Vec::new();
+    let (title, keys, width) = match modal {
+        procs::Modal::Kill { name, sig, stage, .. } => {
+            let signame = procs::SIGNALS.get(*sig).map_or("?", |s| s.0);
+            let keys = match stage {
+                procs::Stage::Choose => {
+                    for (i, (n, num)) in procs::SIGNALS.iter().enumerate() {
+                        let st = if i == *sig { Style::default().fg(p.main).add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { value };
+                        lines.push((format!(" {n:<5}{num:>3} "), st));
+                    }
+                    " ↑↓ choose · enter · esc "
+                }
+                procs::Stage::Confirm => {
+                    lines.push((format!("send {signame} to {name} ({pid})?  y: send · n: cancel"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD)));
+                    ""
+                }
+                procs::Stage::Sending => {
+                    lines.push((format!("sending {signame} …"), value));
+                    " esc: stop waiting "
+                }
+                procs::Stage::Done(Ok(())) => {
+                    lines.push((format!("{signame} sent"), Style::default().fg(p.main).add_modifier(Modifier::BOLD)));
+                    " any key "
+                }
+                procs::Stage::Done(Err(e)) => {
+                    lines.push((format!("not sent: {e}"), Style::default().fg(RED).add_modifier(Modifier::BOLD)));
+                    " any key "
+                }
+            };
+            (format!(" signal {name} ({pid}) on {} ", m.cfg.name), keys, 60)
+        }
+        procs::Modal::Detail { full, .. } => {
+            let name = pr.map_or("?", |x| x.name.as_str());
+            match pr {
+                None => lines.push(("no longer in the list".into(), Style::default().fg(AMBER))),
+                Some(x) => {
+                    let (g, md) = gpu_sum(x);
+                    let mut row = |k: &str, v: String| lines.push((format!("{k:<8} {v}"), value));
+                    row("user", x.user.clone());
+                    row("state", format!("{} {}", x.st, state_name(x.st)));
+                    row("threads", x.thr.to_string());
+                    row("cpu", format!("{:.1}% of one core", x.cpu));
+                    let grow = if x.grow.abs() >= 1024.0 { format!(" · {}{}/min", if x.grow > 0.0 { "+" } else { "-" }, fmt::kib(x.grow.abs() as u64)) } else { String::new() };
+                    row("memory", format!("{}{grow}", fmt::kib(x.rss)));
+                    if !x.gpu.is_empty() {
+                        let mem: u64 = x.gpu.iter().map(|d| d.mem).sum();
+                        row("gpu", format!("{g:.0}% · media {md:.0}% · {}", fmt::kib(mem)));
+                    }
+                    if x.flags != 0 {
+                        row("flags", flag_names(x.flags));
+                    }
+                    let cmd = match full {
+                        Some(Ok(c)) if !c.is_empty() => c.clone(),
+                        Some(Err(e)) => format!("{}  (full command line: {e})", x.cmd),
+                        _ => x.cmd.clone(),
+                    };
+                    lines.push((String::new(), value));
+                    lines.push((cmd, Style::default().fg(p.main)));
+                }
+            }
+            (format!(" {name} ({pid}) on {} ", m.cfg.name), " k: signal · esc: close ", 100)
+        }
+    };
+    let width = width.min(screen.width.saturating_sub(4).max(screen.width.min(20)));
+    let inner_w = width.saturating_sub(4).max(1) as usize;
+    // wrap long lines (the full command line) by characters
+    let mut wrapped: Vec<(String, Style)> = Vec::new();
+    for (text, st) in lines {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            wrapped.push((String::new(), st));
+        }
+        for chunk in chars.chunks(inner_w) {
+            wrapped.push((chunk.iter().collect(), st));
+        }
+    }
+    let area = centered(screen, width, wrapped.len() as u16 + 2);
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    f.buffer_mut().set_style(area, Style::default().bg(BLACK));
+    let b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(p.main))
+        .title_top(Line::styled(title, Style::default().fg(p.main).add_modifier(Modifier::BOLD)))
+        .title_bottom(Line::styled(keys, label).right_aligned());
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let buf = f.buffer_mut();
+    for (i, (text, st)) in wrapped.iter().take(inner.height as usize).enumerate() {
+        if inner.width > 1 {
+            buf.set_stringn(inner.x + 1, inner.y + i as u16, text, inner.width as usize - 1, *st);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use super::super::gfx::raster::{self, Paint};
+    use super::super::gfx::{Gfx, StripKey, kitty};
+    use super::super::model::MachineCfg;
+    use super::*;
+
+    const UP: &[u8] = b"a=T,U=1";
+
+    fn count(hay: &[u8], pat: &[u8]) -> usize {
+        hay.windows(pat.len()).filter(|w| *w == pat).count()
+    }
+    fn snap() -> Snapshot {
+        serde_json::from_str(include_str!("testdata/snap.json")).expect("fixture parses")
+    }
+    fn noise(i: usize, k: usize) -> f32 {
+        (((i * 31 + k * 17) as u32).wrapping_mul(2_654_435_761) >> 24) as f32 * 100.0 / 255.0
+    }
+    fn feed(m: &mut Machine, i: usize) {
+        let mut s = snap();
+        s.t = 1_000 + i as u64 * 1_000;
+        s.cpu.tot = noise(i, 0);
+        for (k, c) in s.cpu.cores.iter_mut().enumerate() {
+            *c = noise(i, k + 1);
+        }
+        for (k, g) in s.gpus.iter_mut().enumerate() {
+            g.use_ = Some(noise(i, k + 40));
+        }
+        m.ingest(s);
+    }
+    fn machine(name: &str, n: usize) -> Machine {
+        let mut m = Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 0.8, ssh: None, on_demand: None });
+        for i in 0..n {
+            feed(&mut m, i);
+        }
+        m
+    }
+    fn placeholders(buf: &Buffer) -> usize {
+        buf.content().iter().filter(|c| c.symbol().starts_with(kitty::PLACEHOLDER)).count()
+    }
+    fn braille(buf: &Buffer) -> usize {
+        buf.content().iter().filter(|c| c.symbol().chars().next().is_some_and(|ch| ('\u{2801}'..='\u{28FF}').contains(&ch))).count()
+    }
+    fn text(buf: &Buffer) -> String {
+        let w = buf.area.width as usize;
+        buf.content().chunks(w).map(|r| r.iter().map(|c| c.symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+    fn key() -> StripKey {
+        StripKey { machine: 0, series: "cpu".into() }
+    }
+    /// One frame of the whole view; returns the screen and what would be sent to the terminal for images.
+    fn view(ms: &[Machine], ui: &mut Ui, w: u16, h: u16) -> (Buffer, Vec<u8>) {
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+        t.draw(|f| draw(f, ms, ui)).expect("draw");
+        (t.backend().buffer().clone(), ui.gfx.end_frame())
+    }
+    fn kitty_ui() -> Ui {
+        Ui { gfx: Gfx::kitty((10, 20), false), ..Ui::default() }
+    }
+
+    #[test]
+    fn text_mode_is_unchanged_braille() {
+        let m = machine("a", 60);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 2));
+        let mut g = Gfx::text();
+        g.begin_frame();
+        strip(&mut buf, Rect::new(0, 0, 30, 1), m.hist.get("cpu"), 100.0, pal(&m), &mut g, &key(), m.hist.total());
+        assert!(braille(&buf) > 10);
+        assert_eq!(placeholders(&buf), 0);
+        assert!(g.end_frame().is_empty());
+    }
+    #[test]
+    fn kitty_mode_strip_has_placeholders_not_braille() {
+        let m = machine("a", 60);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 2));
+        let mut g = Gfx::kitty((10, 20), false);
+        g.begin_frame();
+        strip(&mut buf, Rect::new(0, 0, 30, 1), m.hist.get("cpu"), 100.0, pal(&m), &mut g, &key(), m.hist.total());
+        assert_eq!(placeholders(&buf), 30);
+        assert_eq!(braille(&buf), 0);
+    }
+    #[test]
+    fn offline_uses_dim_colour() {
+        let m = machine("a", 60);
+        let on = pal(&m);
+        let off = Pal { main: GREY, dim: scale(GREY, 0.8), online: false, ..on };
+        let mut g = Gfx::kitty((10, 20), false);
+        for (p, expect_upload) in [(on, true), (on, false), (off, true)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 2));
+            g.begin_frame();
+            strip(&mut buf, Rect::new(0, 0, 30, 1), m.hist.get("cpu"), 100.0, p, &mut g, &key(), m.hist.total());
+            assert_eq!(count(&g.end_frame(), UP) > 0, expect_upload);
+        }
+    }
+    #[test]
+    fn main_view_draws_with_images() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        let mut ui = kitty_ui();
+        let (buf, out) = view(&ms, &mut ui, 140, 30);
+        assert!(placeholders(&buf) > 50);
+        assert_eq!(braille(&buf), 0);
+        assert!(!text(&buf).contains('█'), "fill bars are images too");
+        assert!(count(&out, UP) > 0);
+    }
+    #[test]
+    fn main_view_in_text_mode_has_no_images() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        let mut ui = Ui::default();
+        let (buf, out) = view(&ms, &mut ui, 140, 30);
+        assert_eq!(placeholders(&buf), 0);
+        assert!(braille(&buf) > 50);
+        assert!(text(&buf).contains('█'), "text fill bars");
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn second_identical_frame_is_cheap() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        let mut ui = kitty_ui();
+        view(&ms, &mut ui, 140, 30);
+        assert!(view(&ms, &mut ui, 140, 30).1.is_empty());
+    }
+    /// Mean image bytes per second in the 140x30 main view with full history and noisy data (the worst case).
+    fn steady_traffic(ui: &mut Ui) -> usize {
+        let mut ms = [machine("a", 600), machine("b", 600)];
+        view(&ms, ui, 140, 30);
+        let mut sent = 0;
+        for i in 600..610 {
+            for m in ms.iter_mut() {
+                feed(m, i);
+            }
+            sent += view(&ms, ui, 140, 30).1.len();
+        }
+        sent / 10
+    }
+    #[test]
+    fn steady_state_traffic_under_target_over_ssh() {
+        // over ssh the per-core strips stay braille (spec: they are the first to drop back)
+        let mean = steady_traffic(&mut Ui { cores_as_text: true, ..kitty_ui() });
+        eprintln!("steady-state image traffic at 140x30, per-core strips as text: {mean} bytes/s");
+        assert!(mean < 30 * 1024, "{mean} bytes/s");
+    }
+    #[test]
+    fn steady_state_traffic_all_images_is_bounded() {
+        let mean = steady_traffic(&mut kitty_ui());
+        eprintln!("steady-state image traffic at 140x30, everything as images: {mean} bytes/s");
+        assert!(mean < 48 * 1024, "{mean} bytes/s");
+    }
+    #[test]
+    fn cores_as_text_keeps_core_strips_braille() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        let (all, _) = view(&ms, &mut kitty_ui(), 140, 30);
+        let (some, _) = view(&ms, &mut Ui { cores_as_text: true, ..kitty_ui() }, 140, 30);
+        assert_eq!(braille(&all), 0);
+        assert!(braille(&some) > 50);
+        assert!(placeholders(&some) > 20 && placeholders(&some) < placeholders(&all));
+    }
+    #[test]
+    fn popup_draws_with_images() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        let mut ui = kitty_ui();
+        view(&ms, &mut ui, 140, 40);
+        ui.expanded = Some(Target::Cpu(0));
+        let (buf, out) = view(&ms, &mut ui, 140, 40);
+        let area = popup_area(Rect::new(0, 0, 140, 40));
+        let inside = (area.y..area.y + area.height)
+            .flat_map(|y| (area.x..area.x + area.width).map(move |x| (x, y)))
+            .filter(|(x, y)| buf[(*x, *y)].symbol().starts_with(kitty::PLACEHOLDER))
+            .count();
+        assert!(inside > 200, "{inside}");
+        assert!(count(&out, UP) >= 1);
+        // closing it removes its images
+        ui.expanded = None;
+        assert!(count(&view(&ms, &mut ui, 140, 40).1, b"a=d,d=I") >= 1);
+    }
+    #[test]
+    fn popup_points_follow_time_and_keep_gaps() {
+        let now = Instant::now();
+        let ago = |s: u64| now - Duration::from_secs(s);
+        let times: VecDeque<Instant> = [20, 19, 18, 5, 4, 3, 2, 1, 0].into_iter().map(ago).collect();
+        let data: VecDeque<f32> = std::iter::repeat_n(50.0, times.len()).collect();
+        let pts = plot_points(&times, &data, now, 60.0, 100.0, 600);
+        assert!((pts[0].0 - 400.0).abs() < 1.0, "{:?}", pts[0]);
+        assert_eq!(pts[0].1, 0.5);
+        assert_eq!(pts.iter().filter(|p| p.1.is_nan()).count(), 1, "one break for the 13 s hole");
+        assert!(pts.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!((pts[pts.len() - 1].0 - 600.0).abs() < 1.0);
+    }
+    #[test]
+    fn popup_points_outside_the_window_are_dropped() {
+        let now = Instant::now();
+        let times: VecDeque<Instant> = [100u64, 90, 10, 9].into_iter().map(|s| now - Duration::from_secs(s)).collect();
+        let data: VecDeque<f32> = [1.0, 2.0, 3.0, 4.0].into_iter().collect();
+        let pts = plot_points(&times, &data, now, 60.0, 100.0, 600);
+        assert!(pts.iter().all(|p| p.0 >= 0.0), "{pts:?}");
+        assert!(plot_points(&VecDeque::new(), &VecDeque::new(), now, 60.0, 100.0, 600).is_empty());
+    }
+
+    // --- glance fixes ---
+
+    fn test_pal() -> Pal {
+        pal(&machine("a", 1))
+    }
+    fn zombie(name: &str) -> Proc {
+        Proc { name: name.into(), cmd: format!("[{name}]"), st: 'Z', flags: flag::ZOMBIE, ..Proc::default() }
+    }
+    fn normal(name: &str) -> Proc {
+        Proc { name: name.into(), cmd: name.into(), st: 'S', cpu: 5.0, ..Proc::default() }
+    }
+
+    #[test]
+    fn temperature_colours() {
+        let p = test_pal();
+        assert_eq!(hot(84.0, 85.0, "84°C".into(), p).1.fg, Some(p.soft));
+        assert_eq!(hot(85.0, 85.0, "85°C".into(), p).1.fg, Some(AMBER));
+        assert_eq!(hot(95.0, 85.0, "95°C".into(), p).1.fg, Some(RED));
+        let off = Pal { online: false, ..p };
+        assert_eq!(hot(99.0, 85.0, "99°C".into(), off).1.fg, Some(off.soft));
+    }
+    #[test]
+    fn zombies_fold_into_one_row() {
+        let procs = vec![zombie("sh"), zombie("bwrap"), zombie("bwrap"), normal("python3")];
+        assert_eq!(zombies(&procs), Some((3, "bwrap, sh".to_string())));
+        assert!(sorted(&procs).iter().all(|p| p.flags & flag::ZOMBIE == 0));
+        assert_eq!(sorted(&procs).len(), 1);
+        assert_eq!(zombies(&[normal("python3")]), None);
+    }
+    #[test]
+    fn zombie_row_is_first_in_the_table() {
+        let mut s = snap();
+        s.procs = vec![normal("python3"), zombie("bwrap"), zombie("bwrap"), zombie("sh")];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 10));
+        proc_table(&mut buf, Rect::new(0, 0, 100, 10), &s, test_pal(), true);
+        let t = text(&buf);
+        let rows: Vec<&str> = t.lines().collect();
+        assert!(rows[1].contains("3 zombies: bwrap, sh"), "{}", rows[1]);
+        assert!(rows[1].trim_start().starts_with('Z'));
+        assert!(rows[2].contains("python3"), "{}", rows[2]);
+        assert!(!t.contains("[bwrap]"));
+    }
+    #[test]
+    fn no_zombies_no_extra_row() {
+        let mut s = snap();
+        s.procs = vec![normal("python3")];
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 10));
+        proc_table(&mut buf, Rect::new(0, 0, 100, 10), &s, test_pal(), true);
+        assert!(text(&buf).lines().nth(1).is_some_and(|r| r.contains("python3")));
+    }
+
+    // --- colours (owner 2026-12-27: same load colours on every machine, told apart by saturation) ---
+
+    fn with_sat(sat: f32) -> Machine {
+        let mut m = machine("x", 3);
+        m.cfg.sat = sat;
+        m
+    }
+    fn grey(c: Color) -> bool {
+        matches!(c, Color::Rgb(r, g, b) if r == g && g == b)
+    }
+
+    #[test]
+    fn labels_are_the_same_neutral_grey_on_every_machine() {
+        let (a, b) = (pal(&with_sat(0.8)), pal(&with_sat(0.45)));
+        assert_eq!(a.dim, b.dim);
+        assert!(grey(a.dim), "{:?}", a.dim);
+        assert_eq!(a.sat, 0.8);
+        assert_eq!(b.sat, 0.45);
+    }
+    #[test]
+    fn main_values_are_white_not_machine_coloured() {
+        let p = pal(&with_sat(0.8));
+        assert_eq!(main_val("66%".into(), p).1.fg, Some(p.text));
+    }
+    #[test]
+    fn core_numbers_follow_the_load() {
+        let p = pal(&with_sat(0.8));
+        let c = |v: f32| load_style(v, p).fg;
+        let rgb = |t: f32| {
+            let (r, g, b) = raster::heat(t, 0.8);
+            Some(Color::Rgb(r, g, b))
+        };
+        assert_eq!(c(10.0), rgb(0.1));
+        assert_eq!(c(100.0), rgb(1.0));
+        assert_ne!(c(10.0), c(100.0));
+        assert_eq!(load_style(100.0, Pal { online: false, ..p }).fg, Some(p.dim));
+    }
+    #[test]
+    fn strips_are_painted_by_load_at_the_machine_saturation() {
+        assert_eq!(strip_paint(pal(&with_sat(0.45))), Paint::Heat(0.45));
+        let off = Pal { online: false, ..pal(&with_sat(0.45)) };
+        assert!(matches!(strip_paint(off), Paint::Flat(_)));
+    }
+    #[test]
+    fn idle_process_rows_are_dimmed() {
+        let mut s = snap();
+        s.procs = vec![normal("busy"), Proc { name: "idle".into(), cmd: "idle".into(), st: 'S', cpu: 0.5, rss: 4096, ..Proc::default() }];
+        let p = test_pal();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 100, 10));
+        proc_table(&mut buf, Rect::new(0, 0, 100, 10), &s, p, true);
+        let t = text(&buf);
+        let row = |name: &str| t.lines().position(|l| l.contains(name)).expect("row") as u16;
+        let col = |name: &str| t.lines().find(|l| l.contains(name)).and_then(|l| l.find(name)).expect("col") as u16;
+        assert_eq!(buf[(col("busy"), row("busy"))].fg, p.text);
+        assert_eq!(buf[(col("idle"), row("idle"))].fg, IDLE);
+    }
+    #[test]
+    fn text_bar_is_one_flat_colour_and_amber_when_nearly_full() {
+        let p = test_pal();
+        let mut g = Gfx::text();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        bar(&mut buf, Rect::new(0, 0, 20, 1), 0.5, p, &mut g, 1);
+        assert_eq!(buf[(0, 0)].symbol(), "█");
+        assert_eq!(buf[(0, 0)].fg, buf[(9, 0)].fg, "no gradient along the bar");
+        assert_ne!(buf[(0, 0)].fg, AMBER);
+        bar(&mut buf, Rect::new(0, 0, 20, 1), 0.95, p, &mut g, 1);
+        assert_eq!(buf[(0, 0)].fg, AMBER);
+    }
+    #[test]
+    fn bars_are_images_with_pixel_graphs_on() {
+        let p = test_pal();
+        let mut g = Gfx::kitty((10, 20), false);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        g.begin_frame();
+        bar(&mut buf, Rect::new(0, 0, 20, 1), 0.5, p, &mut g, 1);
+        assert_eq!(placeholders(&buf), 20);
+        assert_eq!(count(&g.end_frame(), UP), 1);
+        // an unchanged bar costs nothing
+        g.begin_frame();
+        bar(&mut buf, Rect::new(0, 0, 20, 1), 0.5, p, &mut g, 1);
+        assert!(g.end_frame().is_empty());
+    }
+
+    #[test]
+    fn backdrop_is_true_black_everywhere() {
+        let ms = [machine("a", 60), machine("b", 60)];
+        for expanded in [None, Some(Target::Cpu(0)), Some(Target::Procs(1))] {
+            for mut ui in [Ui::default(), kitty_ui()] {
+                ui.expanded = expanded.clone();
+                let (buf, _) = view(&ms, &mut ui, 140, 40);
+                let other = buf.content().iter().filter(|c| c.bg != BLACK && c.bg != PINK).count();
+                assert_eq!(other, 0, "popup {expanded:?}");
+            }
+        }
+        assert_eq!(BLACK, Color::Rgb(0, 0, 0));
+    }
+
+    // --- folding (spec part 2) ---
+
+    fn folded_ui(which: &[usize], kitty: bool) -> Ui {
+        let mut ui = if kitty { kitty_ui() } else { Ui::default() };
+        for i in which {
+            ui.toggle_fold(*i);
+        }
+        ui
+    }
+    fn row_with<'a>(t: &'a str, needle: &str) -> (u16, &'a str) {
+        t.lines().enumerate().find(|(_, l)| l.contains(needle)).map(|(i, l)| (i as u16, l)).unwrap_or_else(|| panic!("no row with {needle:?}"))
+    }
+
+    #[test]
+    fn toggle_fold_flips() {
+        let mut ui = Ui::default();
+        assert!(!ui.is_folded(1));
+        ui.toggle_fold(1);
+        assert!(ui.is_folded(1) && !ui.is_folded(0));
+        ui.toggle_fold(1);
+        assert!(!ui.is_folded(1));
+    }
+    #[test]
+    fn folded_machine_is_one_line_with_its_vitals() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let (buf, _) = view(&ms, &mut folded_ui(&[1], false), 140, 40);
+        let t = text(&buf);
+        let (_, line) = row_with(&t, "▸ beta");
+        assert!(line.contains("CPU") && line.contains("RAM") && line.contains("°C"), "{line}");
+        assert_eq!(t.matches("beta").count(), 1, "nothing else of it is drawn");
+        assert!(!t.contains("beta processes"));
+        assert!(t.contains("▾ alpha") && t.contains("alpha processes"));
+    }
+    #[test]
+    fn open_machines_take_the_freed_space() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let (buf, _) = view(&ms, &mut folded_ui(&[1], false), 140, 40);
+        let t = text(&buf);
+        let (y, line) = row_with(&t, "▾ alpha");
+        assert!(line.starts_with('╭') && line.ends_with('╮'), "full width: {line}");
+        // the folded line sits above, and costs exactly one row
+        assert_eq!(row_with(&t, "▸ beta").0, 0);
+        assert_eq!(y, 1);
+        assert!(t.lines().last().is_some_and(|l| l.starts_with('╰')), "the rest is used to the bottom");
+    }
+    #[test]
+    fn folding_the_first_machine_makes_the_second_the_big_one() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let (buf, _) = view(&ms, &mut folded_ui(&[0], false), 140, 40);
+        let t = text(&buf);
+        assert!(t.contains("▸ alpha") && !t.contains("alpha processes"));
+        let (_, head) = row_with(&t, "command");
+        assert!(head.contains("thr"), "the remaining machine gets the big process table: {head}");
+    }
+    #[test]
+    fn titles_are_fold_targets() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let mut ui = folded_ui(&[1], false);
+        let (buf, _) = view(&ms, &mut ui, 140, 40);
+        let t = text(&buf);
+        assert_eq!(ui.hit(5, row_with(&t, "▸ beta").0), Some(Target::Fold(1)));
+        assert_eq!(ui.hit(5, row_with(&t, "▾ alpha").0), Some(Target::Fold(0)));
+        // inside the block it is still the block that is hit
+        assert_eq!(ui.hit(5, row_with(&t, "▾ alpha").0 + 1), Some(Target::Cpu(0)));
+    }
+    #[test]
+    fn everything_folded_and_narrow_screens_do_not_break() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        for (w, h) in [(140, 40), (80, 60), (60, 20), (20, 3), (140, 1)] {
+            for which in [&[0usize, 1][..], &[0], &[1], &[]] {
+                let (buf, _) = view(&ms, &mut folded_ui(which, true), w, h);
+                let t = text(&buf);
+                if h >= 3 && w >= 60 {
+                    for i in which {
+                        assert!(t.contains(["▸ alpha", "▸ beta"][*i]), "{w}x{h} {which:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn folded_line_shows_trouble() {
+        let mut m = machine("alpha", 3);
+        let mut s = snap();
+        s.t = 99_000;
+        s.cpu.temp = Some(60.0);
+        for g in s.gpus.iter_mut() {
+            g.temp = Some(40.0);
+        }
+        if let Some(g) = s.gpus.first_mut() {
+            g.temp = Some(97.0);
+        }
+        s.procs = vec![normal("ok"), zombie("z"), Proc { flags: flag::GROWING, ..normal("leak") }, Proc { flags: flag::GPU, ..normal("game") }];
+        assert_eq!(hottest(&s), Some(97.0));
+        assert_eq!(flagged(&s), 2, "zombie and growing count; plain GPU use does not");
+        m.ingest(s);
+        let (buf, _) = view(&[m], &mut folded_ui(&[0], false), 100, 10);
+        let t = text(&buf);
+        let (y, line) = row_with(&t, "▸ alpha");
+        assert!(line.contains("97°C") && line.contains("2 flagged"), "{line}");
+        let x = line[..line.find("97°C").expect("temp")].chars().count() as u16;
+        assert_eq!(buf[(x, y)].fg, RED);
+    }
+    #[test]
+    fn folded_offline_machine_says_so() {
+        let m = Machine::new(MachineCfg { name: "gone".into(), addr: "test:1".into(), color: Color::Rgb(1, 2, 3), sat: 0.8, ssh: None, on_demand: None });
+        let (buf, _) = view(&[m], &mut folded_ui(&[0], false), 100, 10);
+        let t = text(&buf);
+        assert!(row_with(&t, "▸ gone").1.contains("connecting"), "{t}");
+    }
+    #[test]
+    fn folding_removes_the_machines_images() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let mut ui = kitty_ui();
+        view(&ms, &mut ui, 140, 40);
+        ui.toggle_fold(1);
+        let (_, out) = view(&ms, &mut ui, 140, 40);
+        assert!(count(&out, b"a=d,d=I") > 5);
+    }
+    #[test]
+    fn hint_mentions_folding() {
+        let ms = [machine("alpha", 60), machine("beta", 60)];
+        let (buf, _) = view(&ms, &mut Ui::default(), 140, 40);
+        assert!(text(&buf).contains("title: fold · block: graph"));
+    }
+
+    #[test]
+    fn activating_a_title_folds_and_a_block_opens_its_graph() {
+        let mut ui = Ui::default();
+        assert!(ui.activate(Some(Target::Fold(1))), "fold state changed");
+        assert!(ui.is_folded(1) && ui.expanded.is_none());
+        assert!(ui.activate(Some(Target::Fold(1))));
+        assert!(!ui.is_folded(1));
+        assert!(!ui.activate(Some(Target::Cpu(0))));
+        assert_eq!(ui.expanded, Some(Target::Cpu(0)));
+        // anything closes an open graph first
+        assert!(!ui.activate(Some(Target::Fold(1))));
+        assert!(ui.expanded.is_none() && !ui.is_folded(1));
+        assert!(!ui.activate(None));
+    }
+    #[test]
+    fn folding_drops_focus_inside_that_machine() {
+        let mut ui = Ui { focus: Some(Target::Mem(1)), ..Ui::default() };
+        ui.toggle_fold(1);
+        assert_eq!(ui.focus, Some(Target::Fold(1)));
+        let mut ui = Ui { focus: Some(Target::Mem(0)), ..Ui::default() };
+        ui.toggle_fold(1);
+        assert_eq!(ui.focus, Some(Target::Mem(0)));
+    }
+
+    // --- process actions (spec part 3) ---
+
+    fn many(n: u32) -> Machine {
+        let mut m = machine("alpha", 3);
+        let mut s = snap();
+        s.t = 99_000;
+        s.procs = (0..n).map(|i| Proc { pid: 100 + i, rss: 1000, cpu: 90.0 - i as f32, ..normal(&format!("job{i:02}")) }).collect();
+        m.ingest(s);
+        m
+    }
+    fn line_of(t: &str, needle: &str) -> u16 {
+        t.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no line with {needle:?} in\n{t}")) as u16
+    }
+
+    #[test]
+    fn the_selected_row_is_highlighted() {
+        let ms = [many(5)];
+        let mut ui = Ui::default();
+        ui.panel(0).sel = Some(102);
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        assert_eq!(buf[(10, line_of(&t, "job02"))].bg, SEL);
+        assert_eq!(buf[(10, line_of(&t, "job01"))].bg, BLACK);
+    }
+    #[test]
+    fn rows_and_column_heads_are_click_targets() {
+        let ms = [many(5)];
+        let mut ui = Ui::default();
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        let at = |x: u16, y: u16| ui.proc_hits.iter().find(|(r, _, _)| r.contains(Position::new(x, y))).map(|h| h.2);
+        assert_eq!(at(10, line_of(&t, "job03")), Some(procs::Hit::Row(103)));
+        let head = line_of(&t, "command");
+        let col = |name: &str| t.lines().nth(head as usize).and_then(|l| l.find(name)).map(|b| t.lines().nth(head as usize).unwrap()[..b].chars().count() as u16).expect("column");
+        assert_eq!(at(col("cpu") + 1, head), Some(procs::Hit::Col(procs::SortBy::Cpu)));
+        assert_eq!(at(col("mem") + 1, head), Some(procs::Hit::Col(procs::SortBy::Mem)));
+        assert_eq!(at(col("pid") + 1, head), Some(procs::Hit::Col(procs::SortBy::Pid)));
+        assert_eq!(at(col("command") + 1, head), Some(procs::Hit::Col(procs::SortBy::Name)));
+    }
+    #[test]
+    fn the_sorted_column_is_marked_and_rows_follow() {
+        let ms = [many(5)];
+        let mut ui = Ui::default();
+        ui.panel(0).sort = procs::SortBy::Pid;
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        assert!(t.contains("pid▾"), "{t}");
+        assert!(!t.contains("cpu▾"));
+        ui.panel(0).sort = procs::SortBy::Name;
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        assert!(text(&buf).contains("command▾"));
+    }
+    #[test]
+    fn a_filter_is_shown_and_applied() {
+        let ms = [many(12)];
+        let mut ui = Ui::default();
+        ui.panel(0).filter = "job1".into();
+        ui.panel(0).typing = true;
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        assert!(t.contains("/job1▏"), "{t}");
+        assert!(t.contains("job10") && t.contains("job11") && !t.contains("job02"));
+        assert!(t.contains("2 of 12"));
+    }
+    #[test]
+    fn the_list_scrolls_to_the_selection() {
+        let ms = [many(60)];
+        let mut ui = Ui::default();
+        let (buf, _) = view(&ms, &mut ui, 120, 30);
+        assert!(!text(&buf).contains("job59"));
+        ui.panel(0).sel = Some(159);
+        ui.panel(0).sel_row = 59;
+        let (buf, _) = view(&ms, &mut ui, 120, 30);
+        let t = text(&buf);
+        assert!(t.contains("job59") && !t.contains("job00"), "{t}");
+    }
+    #[test]
+    fn kill_dialog_lists_signals_then_asks() {
+        let ms = [many(5)];
+        let mut ui = Ui::default();
+        ui.modal = Some(procs::Modal::Kill { mi: 0, pid: 102, name: "job02".into(), sig: 1, stage: procs::Stage::Choose });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        assert!(t.contains("signal job02 (102) on alpha"), "{t}");
+        assert!(t.contains("TERM") && t.contains("KILL") && t.contains("USR2"));
+        let y = line_of(&t, "KILL");
+        let x = t.lines().nth(y as usize).unwrap().split("KILL").next().unwrap().chars().count() as u16;
+        assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED), "the chosen signal stands out");
+        ui.modal = Some(procs::Modal::Kill { mi: 0, pid: 102, name: "job02".into(), sig: 1, stage: procs::Stage::Confirm });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        assert!(text(&buf).contains("send KILL to job02 (102)?  y: send · n: cancel"));
+        ui.modal = Some(procs::Modal::Kill { mi: 0, pid: 102, name: "job02".into(), sig: 1, stage: procs::Stage::Done(Err("Operation not permitted".into())) });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        assert!(text(&buf).contains("not sent: Operation not permitted"));
+        ui.modal = Some(procs::Modal::Kill { mi: 0, pid: 102, name: "job02".into(), sig: 1, stage: procs::Stage::Done(Ok(())) });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        assert!(text(&buf).contains("KILL sent"));
+    }
+    #[test]
+    fn detail_shows_the_process_in_full() {
+        let ms = [many(5)];
+        let mut ui = Ui::default();
+        ui.modal = Some(procs::Modal::Detail { mi: 0, pid: 102, full: Some(Ok("job02 --with every --argument it --was started --with".into())) });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        let t = text(&buf);
+        assert!(t.contains("job02 (102) on alpha"), "{t}");
+        assert!(t.contains("--was started --with"));
+        for label in ["user", "state", "threads", "memory", "cpu"] {
+            assert!(t.contains(label), "{label}");
+        }
+        assert!(t.contains("k: signal"));
+        // gone meanwhile
+        ui.modal = Some(procs::Modal::Detail { mi: 0, pid: 999, full: None });
+        let (buf, _) = view(&ms, &mut ui, 120, 40);
+        assert!(text(&buf).contains("no longer in the list"));
+    }
+    #[test]
+    fn dialogs_fit_small_screens() {
+        let ms = [many(5)];
+        for (w, h) in [(40, 12), (20, 5), (8, 2)] {
+            let mut ui = Ui::default();
+            ui.modal = Some(procs::Modal::Kill { mi: 0, pid: 102, name: "job02".into(), sig: 0, stage: procs::Stage::Choose });
+            view(&ms, &mut ui, w, h);
+            ui.modal = Some(procs::Modal::Detail { mi: 0, pid: 102, full: None });
+            view(&ms, &mut ui, w, h);
+        }
+    }
+    #[test]
+    fn hint_names_the_process_keys() {
+        let ms = [many(5)];
+        let mut ui = Ui { focus: Some(Target::Procs(0)), ..Ui::default() };
+        let (buf, _) = view(&ms, &mut ui, 140, 40);
+        assert!(text(&buf).contains("↑↓ select · enter: detail · k: signal · /: filter · s: sort"));
+    }
+
+    fn on_demand(name: &str) -> Machine {
+        Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 1.0, ssh: None, on_demand: Some("cmd".into()) })
+    }
+
+    #[test]
+    fn folded_on_demand_machine_says_nothing_runs() {
+        let ms = [machine("a", 5), on_demand("pixel")];
+        let (buf, _) = view(&ms, &mut folded_ui(&[1], false), 120, 30);
+        let t = text(&buf);
+        let line = t.lines().find(|l| l.contains("▸ pixel")).expect("folded line");
+        assert!(line.contains("not running"), "{line}");
+        assert!(!line.contains("connecting") && !line.contains("never seen"), "{line}");
+    }
+
+    #[test]
+    fn opened_on_demand_machine_says_it_is_starting() {
+        let ms = [machine("a", 5), on_demand("pixel")];
+        let (buf, _) = view(&ms, &mut folded_ui(&[], false), 140, 40);
+        let t = text(&buf);
+        assert!(t.contains("starting the collector"), "{t}");
+    }
+
+    #[test]
+    fn battery_is_in_the_title_and_on_the_folded_line() {
+        let mut m = on_demand("pixel");
+        let mut s = snap();
+        s.bat = Some(netmon_proto::Bat { pct: 17.0, chg: false, temp: Some(34.0), w: Some(-1.63) });
+        m.ingest(s);
+        let (buf, _) = view(std::slice::from_ref(&m), &mut folded_ui(&[], false), 140, 40);
+        let t = text(&buf);
+        assert!(t.lines().next().is_some_and(|l| l.contains("bat 17%") && l.contains("-1.6W")), "{}", t.lines().next().unwrap_or(""));
+        let (buf, _) = view(std::slice::from_ref(&m), &mut folded_ui(&[0], false), 140, 40);
+        assert!(text(&buf).lines().next().is_some_and(|l| l.contains("bat 17%")));
+        // charging shows as such
+        m.snap.as_mut().unwrap().bat = Some(netmon_proto::Bat { pct: 80.0, chg: true, temp: None, w: Some(12.4) });
+        let (buf, _) = view(std::slice::from_ref(&m), &mut folded_ui(&[], false), 140, 40);
+        assert!(text(&buf).lines().next().is_some_and(|l| l.contains("bat 80%") && l.contains("+12W")), "{}", text(&buf).lines().next().unwrap_or(""));
     }
 }

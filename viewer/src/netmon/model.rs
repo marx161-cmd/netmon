@@ -13,12 +13,21 @@ pub struct MachineCfg {
     pub name: String,
     pub addr: String,
     pub color: Color,
+    /// Saturation of this machine's load colours (0..=1): what tells machines apart.
+    pub sat: f32,
+    /// `user@host[:port]` for process actions on this machine, when it is not one of the known ones.
+    pub ssh: Option<String>,
+    /// Some(command): this machine has no collector service. The viewer runs this command on it (over ssh)
+    /// while its panel is open and reads the samples from the command's output. The Pixel.
+    pub on_demand: Option<String>,
 }
 
 #[derive(Default)]
 pub struct History {
     pub times: VecDeque<Instant>,
     pub series: HashMap<String, VecDeque<f32>>,
+    /// Samples dropped from the front so far: sample `i` of a series has the absolute number `popped + i`.
+    pub popped: u64,
 }
 
 impl History {
@@ -40,12 +49,18 @@ impl History {
         }
         if self.times.len() > HIST {
             self.times.pop_front();
+            self.popped += 1;
             for s in self.series.values_mut() {
                 while s.len() > self.times.len() {
                     s.pop_front();
                 }
             }
         }
+    }
+
+    /// Samples ever pushed (the absolute number of the next one).
+    pub fn total(&self) -> u64 {
+        self.popped + self.times.len() as u64
     }
 
     pub fn get(&self, k: &str) -> Option<&VecDeque<f32>> {
@@ -71,6 +86,16 @@ pub fn pct(used: u64, total: u64) -> f32 {
 impl Machine {
     pub fn new(cfg: MachineCfg) -> Self {
         Self { cfg, snap: None, last_seen: None, last_seen_wall: None, err: None, hist: History::default(), last_t: 0 }
+    }
+
+    /// Back to "never seen": an on-demand machine whose panel was folded. Its history starts again on opening.
+    pub fn reset(&mut self) {
+        self.snap = None;
+        self.last_seen = None;
+        self.last_seen_wall = None;
+        self.err = None;
+        self.hist = History::default();
+        self.last_t = 0;
     }
 
     /// Fresh = a snapshot within the last 3.5 s.
@@ -158,5 +183,35 @@ impl Machine {
         self.last_seen_wall = Some(SystemTime::now());
         self.err = None;
         self.snap = Some(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_counts_dropped_samples() {
+        let mut h = History::default();
+        let t = Instant::now();
+        for i in 0..(HIST + 5) {
+            h.push(t, vec![("cpu".into(), i as f32)]);
+        }
+        assert_eq!(h.times.len(), HIST);
+        assert_eq!(h.popped, 5);
+        assert_eq!(h.total(), (HIST + 5) as u64);
+        assert_eq!(h.get("cpu").and_then(|s| s.front().copied()), Some(5.0));
+    }
+
+    #[test]
+    fn reset_forgets_the_machine() {
+        let snap: Snapshot = serde_json::from_str(include_str!("testdata/snap.json")).expect("fixture parses");
+        let mut m = Machine::new(MachineCfg { name: "pixel".into(), addr: "x:1".into(), color: Color::Rgb(1, 2, 3), sat: 1.0, ssh: None, on_demand: Some("cmd".into()) });
+        m.ingest(snap);
+        m.err = Some("gone".into());
+        assert!(m.online() && m.hist.total() == 1);
+        m.reset();
+        assert!(m.snap.is_none() && m.last_seen.is_none() && m.err.is_none() && !m.online());
+        assert_eq!(m.hist.times.len(), 0, "history starts again when the panel is opened again");
     }
 }

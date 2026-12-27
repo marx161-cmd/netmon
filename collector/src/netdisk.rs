@@ -49,7 +49,8 @@ impl NetDisk {
                 if f.len() < 9 {
                     continue;
                 }
-                if name.starts_with("tailscale") {
+                // Android has no interface names of its own choosing: Tailscale's VPN there is a tun device
+                if name.starts_with("tailscale") || (cfg!(target_os = "android") && name.starts_with("tun")) {
                     trx += f[0];
                     ttx += f[8];
                 } else if !virtual_if(name) {

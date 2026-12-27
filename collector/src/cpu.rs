@@ -36,7 +36,8 @@ impl CpuCollector {
         Self {
             prev: Vec::new(),
             freq_paths,
-            temp_path: find_cpu_temp(),
+            // a phone has no hwmon CPU sensor: its big-core thermal zone instead
+            temp_path: find_cpu_temp().or_else(|| crate::pixel::find_zone("BIG")),
             name: cpu_name(),
             buf: Vec::with_capacity(4096),
         }
@@ -127,9 +128,13 @@ fn cpu_name() -> String {
         .lines()
         .find(|l| l.starts_with("model name"))
         .and_then(|l| l.split(':').nth(1))
-        .unwrap_or("CPU")
-        .trim()
-        .to_string();
+        .map(|v| v.trim().to_string())
+        // ARM kernels print no model name; Android knows the SoC's ("Tensor G5")
+        .or_else(|| {
+            let out = std::process::Command::new("/system/bin/getprop").arg("ro.soc.model").output().ok()?;
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "CPU".into());
     // "AMD Ryzen 5 8600G w/ Radeon 760M Graphics" -> "Ryzen 5 8600G";
     // "Intel(R) Core(TM) i5-9500 CPU @ 3.00GHz" -> "i5-9500"
     let cleaned = raw
