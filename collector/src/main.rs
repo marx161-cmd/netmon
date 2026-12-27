@@ -14,6 +14,7 @@
 //! Collection logic follows btop's Linux collectors (Apache-2.0, aristocratos)
 //! and the homelab btop patches (~/builds/btop-homelab, Apache-2.0).
 
+mod relay;
 mod cpu;
 mod gpu_amd;
 mod gpu_intel;
@@ -155,9 +156,13 @@ fn main() {
     let mut once = false;
     let mut to_stdout = false;
     let mut proc_every: u64 = 2;
+    let mut relay_mode = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--relay" => relay_mode = true,
+            "--tap" => relay::tap(&args.next().expect("--tap ADDR:PORT")),
+            "--" if relay_mode => relay::relay(&bind, &args.collect::<Vec<_>>(), BACKLOG_SECS as usize),
             "--bind" => bind = args.next().expect("--bind ADDR:PORT"),
             "--interval-ms" => interval_ms = args.next().and_then(|v| v.parse().ok()).expect("--interval-ms N"),
             "--mount" => mounts.push(args.next().expect("--mount PATH")),
@@ -165,7 +170,7 @@ fn main() {
             "--stdout" => to_stdout = true,
             "--proc-every" => proc_every = args.next().and_then(|v| v.parse::<u64>().ok()).expect("--proc-every N").max(1),
             "-h" | "--help" => {
-                println!("netmon-collector [--bind ADDR:PORT | --stdout] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]");
+                println!("netmon-collector [--bind ADDR:PORT | --stdout] [--interval-ms N] [--proc-every N] [--mount PATH]... [--once]\nnetmon-collector --relay --bind ADDR:PORT -- COMMAND...   one shared feed of a command's samples\nnetmon-collector --tap ADDR:PORT                         read a shared feed to stdout");
                 return;
             }
             other => {

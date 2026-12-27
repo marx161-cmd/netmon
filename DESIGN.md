@@ -384,3 +384,43 @@ terminals added up (two were running when this was built).
 - Phone (2026-12-27): Termux `~/bin/netmon` (repo `deploy/bin/netmon-phone`, installed by `deploy-pixel.sh`) runs
   `ssh -t comrade@comrade ~/.local/bin/netmon`, so `netmon` on the phone opens the same session. Checked by
   running it on the phone through ssh: joined/created the session, `q` ended it. Not seen by the owner in Termux.
+- Workspace (2026-12-27, owner): i3 workspace 2 always holds netmon. `~/.config/i3/config` moves the Ghostty window
+  titled `netmon` to workspace 2 (no border) and starts `~/bin/netmon-window` at login; this replaced the btop wall
+  autostart (config backup `config.bak-20261227-netmonws`). `netmon-window` opens one window only: if a Ghostty
+  window titled `netmon` exists it just focuses it. Ghostty is used for nothing else.
+- Seen 2026-12-27: a 14-hour-old Ghostty window stopped painting and following resizes after it joined the session
+  (alive, still reading). Cause not found. A fresh window was fine. If it comes back, look there first.
+
+## Independent viewers, one shared Pixel feed (built 2026-12-27 evening, replaces the shared tmux session)
+
+The shared tmux session (section above) lasted an hour: phone and desktop fought over one screen (size, cell
+shape), and the Ghostty window on comrade went transparent and stopped following resizes after a click in it
+(seen three times; not reproduced with test windows, cause not found). Owner: make the viewers independent
+and let them read the same collector; the Pixel can run its own viewer.
+
+- `netmon` is the plain viewer again everywhere (`~/.local/bin/netmon`; the launcher, `netmon-viewer`, the tmux
+  hook and the USR1 re-send are gone). Each start is its own viewer.
+- One feed for the Pixel: `netmon-pixel-relay.service` on comrade runs
+  `netmon-collector --relay --bind 100.108.8.60:9852 -- ssh … system@100.69.13.12 "sudo -n ~/.local/bin/netmon-collector --stdout"`
+  (`collector/src/relay.rs`). It starts that command when the first viewer connects, passes the samples to
+  every viewer, gives late viewers the history so far, ends the command 10 s after the last viewer left, and
+  drops all viewers when the command ends (they reconnect, which starts it again). Any number of viewers,
+  on any machine = one collector on the phone. Still no port and no service on the phone.
+- Viewers read it with `netmon-collector --tap 100.108.8.60:9852` (the Pixel's on-demand command, marked
+  `here:` = run on the viewer's own machine). Fold/at-home behaviour is unchanged: a viewer reads the feed
+  while its Pixel panel is open or the phone is at home.
+- Pixel: native viewer, Termux `~/.local/bin/netmon-viewer` (aarch64, built on comrade by
+  `deploy/deploy-pixel.sh`), behind the command `~/.local/bin/netmon` (wrapper `deploy/bin/netmon-phone`,
+  passes `--top-rows 2`: the first two rows stay empty under the phone's status bar; it must sit in
+  `~/.local/bin` because that comes first in Termux's PATH, a wrapper in `~/bin` lost to the viewer). It reads comrade's and the Dell's collectors over the tailnet and its own samples
+  from the feed on comrade. No `pixel-where` on the phone, so its Pixel panel reads only while open.
+- i3 workspace 2 / `netmon-window` (one Ghostty window, started at login) stay as described above, now with
+  its own viewer and `--graphics kitty`.
+- Checked 2026-12-27: two readers of the feed = one collector on the phone, 0 after they left; comrade's
+  Ghostty window draws with the Pixel line fed through the relay; the phone's own viewer shows all three
+  machines and opens its Pixel panel through the feed. Not seen by the owner yet; whether the Ghostty freeze
+  is gone without tmux is not known.
+- Flicker (2026-12-27): with a big graph open Ghostty showed black frames while the graph's image was
+  replaced (measured: 5 black frames in 5 s at 30 fps). Every frame, text and images, is now written inside
+  one synchronized update (mode 2026); 20 s recorded afterwards, no black frame. Termux never showed it.
+- `--top-rows N` leaves the first N rows empty (also under a big graph and dialogs).

@@ -79,6 +79,14 @@ pub struct Ui {
     pub modal: Option<procs::Modal>,
     /// Where clicks on process rows and column heads go (filled while drawing).
     pub proc_hits: procs::Hits,
+    /// Rows left empty at the top (`--top-rows`; the phone's status bar covers them).
+    pub top_rows: u16,
+}
+
+/// `area` without its first `top` rows.
+pub fn below(area: Rect, top: u16) -> Rect {
+    let t = top.min(area.height);
+    Rect::new(area.x, area.y + t, area.width, area.height - t)
 }
 
 impl Ui {
@@ -1522,7 +1530,7 @@ fn split(area: Rect, bottom_h: u16) -> (Rect, Rect) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32, auto: bool, gfx: &mut Gfx, panels: &mut procs::Panels, hits: &mut procs::Hits) {
+pub fn draw_expanded(f: &mut Frame<'_>, screen: Rect, ms: &[Machine], t: &Target, window: f32, auto: bool, gfx: &mut Gfx, panels: &mut procs::Panels, hits: &mut procs::Hits) {
     // one image per graph of the popup
     let gkey = |n: u64| {
         use std::hash::{Hash, Hasher};
@@ -1530,7 +1538,7 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
         (t, n).hash(&mut h);
         h.finish()
     };
-    let area = popup_area(f.area());
+    let area = popup_area(screen);
     f.render_widget(Clear, area);
     f.buffer_mut().set_style(area, Style::default().bg(BLACK));
     let mi = t.machine();
@@ -1736,12 +1744,13 @@ pub fn draw_expanded(f: &mut Frame<'_>, ms: &[Machine], t: &Target, window: f32,
 // ---------------------------------------------------------------------------
 
 pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
-    let screen = f.area();
     ui.hits.clear();
     ui.proc_hits.clear();
     ui.gfx.begin_frame();
     // true black behind everything; images have a transparent background, so it shows through them too
-    f.buffer_mut().set_style(screen, Style::default().bg(BLACK));
+    let whole = f.area();
+    f.buffer_mut().set_style(whole, Style::default().bg(BLACK));
+    let screen = below(whole, ui.top_rows);
     // folded machines: one line each at the top; the open ones share the rest
     let mut top = screen.y;
     for (i, m) in ms.iter().enumerate() {
@@ -1760,7 +1769,7 @@ pub fn draw(f: &mut Frame<'_>, ms: &[Machine], ui: &mut Ui) {
         ui.proc_hits.clear();
         let window = ui.window_for(ms[t.machine()].hist.span());
         ui.shown_window = window;
-        draw_expanded(f, ms, &t, window, ui.is_auto(), &mut ui.gfx, &mut ui.panels, &mut ui.proc_hits);
+        draw_expanded(f, screen, ms, &t, window, ui.is_auto(), &mut ui.gfx, &mut ui.panels, &mut ui.proc_hits);
     }
     draw_modal(f, ms, ui);
 }
@@ -1864,7 +1873,7 @@ fn flag_names(f: u32) -> String {
 
 fn draw_modal(f: &mut Frame<'_>, ms: &[Machine], ui: &Ui) {
     let Some(modal) = &ui.modal else { return };
-    let screen = f.area();
+    let screen = below(f.area(), ui.top_rows);
     let (mi, pid) = match modal {
         procs::Modal::Detail { mi, pid, .. } | procs::Modal::Kill { mi, pid, .. } => (*mi, *pid),
     };
@@ -2585,6 +2594,25 @@ mod tests {
 
     fn on_demand(name: &str) -> Machine {
         Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 1.0, ssh: None, home_check: None, on_demand: Some("cmd".into()) })
+    }
+
+    #[test]
+    fn top_rows_stay_empty_also_under_a_big_graph() {
+        // on the phone the status bar covers the first rows of the terminal
+        let ms = [machine("a", 5), machine("b", 5)];
+        let mut ui = folded_ui(&[1], false);
+        ui.top_rows = 2;
+        let (buf, _) = view(&ms, &mut ui, 120, 30);
+        let t = text(&buf);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].trim().is_empty() && lines[1].trim().is_empty(), "{:?}", &lines[..3]);
+        assert!(lines[2].contains("▸ b"), "the folded line comes right below: {}", lines[2]);
+        ui.expanded = Some(Target::Cpu(0));
+        let (buf, _) = view(&ms, &mut ui, 120, 30);
+        let t = text(&buf);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].trim().is_empty() && lines[1].trim().is_empty(), "{:?}", &lines[..3]);
+        assert!(!lines[2].trim().is_empty());
     }
 
     #[test]

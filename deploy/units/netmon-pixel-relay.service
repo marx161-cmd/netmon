@@ -1,0 +1,16 @@
+[Unit]
+Description=netmon shared feed for the Pixel (runs the phone's collector over ssh while a viewer reads; one collector for all viewers)
+Documentation=file:///home/comrade/builds/crossplatform/netmon/DESIGN.md
+
+[Service]
+# The part after -- is the command whose samples are shared: as root on the phone, like its own btop.
+ExecStart=%h/.local/bin/netmon-collector --relay --bind 100.108.8.60:9852 -- ssh -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o BatchMode=yes -o ConnectTimeout=5 -p 8022 system@100.69.13.12 "sudo -n ~/.local/bin/netmon-collector --stdout"
+# Binding fails until tailscale0 has its IP (boot): just retry.
+Restart=always
+RestartSec=5
+Nice=10
+CPUWeight=20
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

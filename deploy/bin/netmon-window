@@ -1,6 +1,15 @@
 #!/bin/bash
-# DESC: open netmon in its own Ghostty window without title bar or other chrome (joins the shared netmon session)
-# TAGS: netmon monitor ghostty window
+# DESC: the one netmon window: Ghostty without title bar or other chrome, pixel graphs on. i3 pins it to workspace 2 and starts it at login; run again it only shows the window that is already there
+# TAGS: netmon monitor ghostty window i3 workspace
 # ARGS: [netmon arguments...]
+# one window only: if it is already open, just go to it
+open=no
+for w in $(xdotool search --name '^netmon$' 2>/dev/null); do
+    xprop -id "$w" WM_CLASS 2>/dev/null | grep -q ghostty && open=yes
+done
+if [ "$open" = yes ]; then
+    i3-msg -q '[class="^com.mitchellh.ghostty$" title="^netmon$"] focus'
+    exit 0
+fi
 exec ghostty --title=netmon --window-decoration=none --gtk-titlebar=false --confirm-close-surface=false --background=000000 \
-    -e "$HOME/.local/bin/netmon" "$@"
+    -e "$HOME/.local/bin/netmon" --graphics kitty "$@"

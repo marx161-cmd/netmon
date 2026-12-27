@@ -221,11 +221,6 @@ impl Gfx {
         self.drop_all(was_on);
     }
 
-    /// Send every image again with the next frame: a terminal that joined the shared tmux session has none.
-    pub fn forget(&mut self) {
-        self.drop_all(self.on);
-    }
-
     fn drop_all(&mut self, was_on: bool) {
         self.tiles.clear();
         self.images.clear();
@@ -350,17 +345,6 @@ mod tests {
         assert!(out.starts_with(&kitty::delete_all(false)));
         assert_eq!(count(&out, UP), 3);
         assert!(String::from_utf8_lossy(&out).contains(",s=96,v=24,"));
-    }
-    #[test]
-    fn forget_sends_every_image_again() {
-        // a terminal that joins a shared tmux session later has none of the images
-        let mut g = Gfx::kitty((10, 20), false);
-        frame(&mut g, 20, 40, (1, 2, 3));
-        assert!(frame(&mut g, 20, 40, (1, 2, 3)).is_empty());
-        g.forget();
-        let out = frame(&mut g, 20, 40, (1, 2, 3));
-        assert!(out.starts_with(&kitty::delete_all(false)));
-        assert_eq!(count(&out, UP), 3);
     }
     #[test]
     fn zero_cell_px_turns_images_off() {

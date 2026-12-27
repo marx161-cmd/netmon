@@ -58,9 +58,8 @@ fn default_machines() -> Vec<MachineCfg> {
     vec![
         mk("comrade", format!("100.108.8.60:{port}"), 0.8, None),
         mk("comintern", format!("100.109.55.11:{port}"), 0.45, None),
-        // No collector service and no port on the phone: the collector runs there only while the panel is
-        // open, started over ssh (the address is its sshd). As root, like the phone's own btop: without root
-        // /proc shows only Termux's own processes.
+        // No collector service and no port on the phone: its collector runs only while somebody watches,
+        // started over ssh by the shared feed on comrade (the address here is the phone's sshd, for signals).
         MachineCfg { home_check: Some(PIXEL_HOME_CHECK.into()), ..mk("pixel", "100.69.13.12:8022".into(), 1.0, Some(PIXEL_COLLECTOR)) },
     ]
 }
@@ -78,21 +77,34 @@ fn feed_wanted(folded: bool, home: bool) -> bool {
     !folded || home
 }
 
-/// What the viewer runs on the Pixel while its panel is open (binary put there by deploy/deploy-pixel.sh).
-const PIXEL_COLLECTOR: &str = "sudo -n ~/.local/bin/netmon-collector --stdout";
+/// Where the Pixel's samples come from: the one shared feed on comrade (`netmon-pixel-relay.service`, see
+/// collector/src/relay.rs). It runs the phone's collector over ssh while at least one viewer reads it, so
+/// any number of viewers, on any machine, means one collector on the phone.
+const PIXEL_COLLECTOR: &str = "here: exec \"$HOME/.local/bin/netmon-collector\" --tap 100.108.8.60:9852";
+
+/// The command line of an on-demand feed. A command marked `here:` is run on the machine the viewer runs
+/// on (it reads a shared feed); any other on the watched machine itself.
+fn demand_argv(w: &procs::Where, cmd: &str) -> Option<Vec<String>> {
+    match cmd.strip_prefix("here:") {
+        Some(local) => procs::feed_args(&procs::Where::Local, local.trim_start()),
+        None => procs::feed_args(w, cmd),
+    }
+}
 
 struct Args {
     machines: Vec<MachineCfg>,
     graphics: Choice,
+    top_rows: u16,
     /// Some(true) = per-core strips as text, Some(false) = as images, None = decide (text over ssh).
     cores: Option<bool>,
 }
 
-const USAGE: &str = "netmon [--machine NAME=HOST:PORT[=#RRGGBB[=USER@HOST[:SSHPORT]]]]... [--graphics auto|kitty|text] [--cores auto|image|text]";
+const USAGE: &str = "netmon [--machine NAME=HOST:PORT[=#RRGGBB[=USER@HOST[:SSHPORT]]]]... [--graphics auto|kitty|text] [--cores auto|image|text] [--top-rows N]";
 
 fn parse_args() -> anyhow::Result<Args> {
     let mut out = Vec::new();
     let mut graphics = Choice::Auto;
+    let mut top_rows = 0u16;
     let mut cores = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -110,13 +122,16 @@ fn parse_args() -> anyhow::Result<Args> {
                 let v = args.next().unwrap_or_default();
                 graphics = detect::parse_choice(&v).ok_or_else(|| anyhow::anyhow!("--graphics {v}: auto, kitty or text"))?;
             }
+            "--top-rows" => {
+                top_rows = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("--top-rows N"))?;
+            }
             "--cores" => {
                 let v = args.next().unwrap_or_default();
                 cores = detect::parse_cores(&v).ok_or_else(|| anyhow::anyhow!("--cores {v}: auto, image or text"))?;
             }
             "-h" | "--help" => {
                 println!(
-                    "{USAGE}\n  --graphics: pixel graphs through the kitty graphics protocol (auto: ask the terminal; inside tmux say kitty,\n              or set NETMON_GRAPHICS=kitty)\n  --cores:    per-core strips as images or braille (auto: braille over ssh, they are most of the traffic)\n  click a strip: full graph · Esc/click: close · Tab/Enter: keyboard · q: quit\n  click a title or 1..9: fold a machine\n  processes: click a row or Tab to the panel, then up/down: select · Enter: detail · k: signal · /: filter · s: sort\n             signals go out directly on this machine, over ssh (existing keys, no sudo) on the others"
+                    "{USAGE}\n  --graphics: pixel graphs through the kitty graphics protocol (auto: ask the terminal; inside tmux say kitty,\n              or set NETMON_GRAPHICS=kitty)\n  --cores:    per-core strips as images or braille (auto: braille over ssh, they are most of the traffic)\n  --top-rows: rows left empty at the top (a phone's status bar)\n  click a strip: full graph · Esc/click: close · Tab/Enter: keyboard · q: quit\n  click a title or 1..9: fold a machine\n  processes: click a row or Tab to the panel, then up/down: select · Enter: detail · k: signal · /: filter · s: sort\n             signals go out directly on this machine, over ssh (existing keys, no sudo) on the others"
                 );
                 std::process::exit(0);
             }
@@ -130,7 +145,7 @@ fn parse_args() -> anyhow::Result<Args> {
     if out.is_empty() {
         out = default_machines();
     }
-    Ok(Args { machines: out, graphics, cores })
+    Ok(Args { machines: out, graphics, cores, top_rows })
 }
 
 /// What `restore` has to undo besides the screen state.
@@ -206,12 +221,8 @@ fn redraws(ev: &Event) -> bool {
     }
 }
 
-/// Set by SIGUSR1: another terminal joined the tmux session (see deploy/tmux-netmon.conf), send the images again.
-static RESEND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn on_usr1(_: libc::c_int) {
-    RESEND.store(true, std::sync::atomic::Ordering::Relaxed);
-}
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
 
 fn cell_px_now() -> (u16, u16) {
     window_size().map(|w| detect::cell_px(w.columns, w.rows, w.width, w.height)).unwrap_or((0, 0))
@@ -228,11 +239,6 @@ fn tmux_passthrough_on() -> Option<(String, String)> {
 }
 
 pub fn main() -> anyhow::Result<()> {
-    // first thing: until it is set, USR1 would end the program
-    // SAFETY: the handler only stores into an atomic
-    unsafe {
-        libc::signal(libc::SIGUSR1, on_usr1 as extern "C" fn(libc::c_int) as libc::sighandler_t);
-    }
     let args = parse_args()?;
     let cfgs = args.machines;
     let (tx, rx) = mpsc::channel();
@@ -246,7 +252,7 @@ pub fn main() -> anyhow::Result<()> {
                 None
             }
             Some(cmd) => {
-                let argv = procs::feed_args(&procs::where_for(&c.name, &c.addr, c.ssh.as_deref()), cmd);
+                let argv = demand_argv(&procs::where_for(&c.name, &c.addr, c.ssh.as_deref()), cmd);
                 if argv.is_none() {
                     no_feed.push((i, "no ssh target known for this machine".into()));
                 }
@@ -303,6 +309,7 @@ pub fn main() -> anyhow::Result<()> {
     let mut ui = draw::Ui {
         gfx,
         cores_as_text: detect::cores_as_text(args.cores, std::env::var_os("SSH_CONNECTION").is_some()),
+        top_rows: args.top_rows,
         ..draw::Ui::default()
     };
     // process actions: how each machine is reached, and the channel their results come back on
@@ -331,12 +338,6 @@ pub fn main() -> anyhow::Result<()> {
     let mut last_draw = Instant::now() - Duration::from_secs(5);
     let res: anyhow::Result<()> = (|| {
         loop {
-            if RESEND.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                ui.gfx.set_cell_px(cell_px_now());
-                ui.gfx.forget();
-                term.clear()?;
-                dirty = true;
-            }
             // an on-demand machine's collector runs while its panel is open, or while the machine is at home
             for (i, feed) in feeds.iter().enumerate() {
                 let Some(feed) = feed else { continue };
@@ -375,14 +376,15 @@ pub fn main() -> anyhow::Result<()> {
                 dirty = true;
             }
             if dirty || last_draw.elapsed() >= Duration::from_secs(1) {
+                // The whole frame, text and images, reaches the screen as one update (synchronized output,
+                // mode 2026): without it Ghostty showed black frames while a big graph's image was replaced.
+                let mut out = stdout();
+                out.write_all(SYNC_BEGIN)?;
                 term.draw(|f| draw::draw(f, &ms, &mut ui))?;
                 // image data goes to the terminal beside ratatui's text
-                let images = ui.gfx.end_frame();
-                if !images.is_empty() {
-                    let mut out = stdout();
-                    out.write_all(&images)?;
-                    out.flush()?;
-                }
+                out.write_all(&ui.gfx.end_frame())?;
+                out.write_all(SYNC_END)?;
+                out.flush()?;
                 last_draw = Instant::now();
                 dirty = false;
             }
@@ -516,7 +518,15 @@ mod tests {
         let p = &ms[2];
         assert_eq!(p.name, "pixel");
         assert_eq!(p.sat, 1.0, "the most saturated of the three");
-        assert!(p.on_demand.as_deref().is_some_and(|c| c.contains("sudo") && c.contains("--stdout")), "as root, like the phone's btop");
+        let cmd = p.on_demand.as_deref().expect("on demand");
+        assert!(cmd.contains("--tap 100.108.8.60:9852"), "read from the one shared feed on comrade: {cmd}");
+        // the feed is read on this machine, wherever the viewer runs: no ssh to the phone per viewer
+        let argv = demand_argv(&procs::Where::Ssh { target: "system@100.69.13.12".into(), port: Some(8022) }, cmd).unwrap();
+        assert_eq!(argv[..2], ["sh".to_string(), "-c".to_string()]);
+        assert!(!argv[2].starts_with("here:") && argv[2].contains("--tap"));
+        // a command without the mark still runs on the machine itself
+        let argv = demand_argv(&procs::Where::Ssh { target: "u@h".into(), port: None }, "collector --stdout").unwrap();
+        assert_eq!(argv[0], "ssh");
         assert!(ms[0].on_demand.is_none() && ms[1].on_demand.is_none());
         assert!(state::starts_folded(&p.name, &[]), "nothing runs on the phone until it is opened");
     }

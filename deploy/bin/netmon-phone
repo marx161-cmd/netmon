@@ -1,8 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# DESC: netmon on the phone: opens the one shared netmon session on comrade over ssh (installed as ~/bin/netmon)
-# TAGS: netmon monitor comrade ssh
-# ARGS: passed to netmon on comrade (they only count if this start creates the session)
-# Closing Termux only leaves the session; q ends netmon for every terminal.
-args=""
-for a in "$@"; do args="$args $(printf '%q' "$a")"; done
-exec ssh -t comrade@comrade "\$HOME/.local/bin/netmon$args"
+# DESC: netmon on the phone: the phone's own viewer (installed as ~/.local/bin/netmon; the viewer itself is ~/.local/bin/netmon-viewer). Reads comrade's and the Dell's collectors over the tailnet and the phone's own samples from the shared feed on comrade
+# TAGS: netmon monitor
+# ARGS: passed to the viewer
+# the first two rows stay empty: the phone's status bar covers them (owner 2026-12-27)
+exec "$HOME/.local/bin/netmon-viewer" --top-rows 2 "$@"
