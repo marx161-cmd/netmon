@@ -657,7 +657,11 @@ fn bat_part(b: &netmon_proto::Bat, p: Pal) -> (String, Style) {
 
 fn offline_text(m: &Machine) -> String {
     if m.cfg.on_demand.is_some() && m.last_seen.is_none() {
-        return "starting the collector there · it runs only while this panel is open ".into();
+        return if m.kept {
+            "at home · starting the collector there · it stays on while the machine is at home ".into()
+        } else {
+            "starting the collector there · it runs only while this panel is open ".into()
+        };
     }
     match (m.last_seen, m.last_seen_wall) {
         (Some(t), Some(w)) => format!("last seen {} ({} ago) · reconnecting ", wall_hm(w), fmt::ago(t.elapsed().as_secs())),
@@ -717,8 +721,8 @@ fn draw_folded(f: &mut Frame<'_>, area: Rect, mi: usize, m: &Machine, ui: &mut U
                 put(&format!("{n} flagged"), Style::default().fg(AMBER).add_modifier(Modifier::BOLD));
             }
         }
-        // folded = its collector is not running at all
-        _ if m.cfg.on_demand.is_some() => {
+        // folded and not at home = its collector is not running at all
+        _ if m.cfg.on_demand.is_some() && !m.kept => {
             put("  ", label);
             put("not running · open it to start its collector", Style::default().fg(GREY));
         }
@@ -2003,7 +2007,7 @@ mod tests {
         m.ingest(s);
     }
     fn machine(name: &str, n: usize) -> Machine {
-        let mut m = Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 0.8, ssh: None, on_demand: None });
+        let mut m = Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 0.8, ssh: None, home_check: None, on_demand: None });
         for i in 0..n {
             feed(&mut m, i);
         }
@@ -2399,7 +2403,7 @@ mod tests {
     }
     #[test]
     fn folded_offline_machine_says_so() {
-        let m = Machine::new(MachineCfg { name: "gone".into(), addr: "test:1".into(), color: Color::Rgb(1, 2, 3), sat: 0.8, ssh: None, on_demand: None });
+        let m = Machine::new(MachineCfg { name: "gone".into(), addr: "test:1".into(), color: Color::Rgb(1, 2, 3), sat: 0.8, ssh: None, home_check: None, on_demand: None });
         let (buf, _) = view(&[m], &mut folded_ui(&[0], false), 100, 10);
         let t = text(&buf);
         assert!(row_with(&t, "▸ gone").1.contains("connecting"), "{t}");
@@ -2580,7 +2584,7 @@ mod tests {
     }
 
     fn on_demand(name: &str) -> Machine {
-        Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 1.0, ssh: None, on_demand: Some("cmd".into()) })
+        Machine::new(MachineCfg { name: name.into(), addr: "test:1".into(), color: Color::Rgb(0x66, 0xff, 0xe8), sat: 1.0, ssh: None, home_check: None, on_demand: Some("cmd".into()) })
     }
 
     #[test]
@@ -2787,5 +2791,26 @@ mod tests {
         let t = text(&view(&ms, &mut ui, 100, 46).0);
         let top = t.lines().next().expect("a line");
         assert!(top.contains("─ 1m auto · +/- zoom · esc close "), "{top}");
+    }
+
+    #[test]
+    fn folded_on_demand_machine_at_home_says_it_is_kept_running() {
+        let mut pixel = on_demand("pixel");
+        pixel.kept = true;
+        let ms = [machine("a", 5), pixel];
+        let (buf, _) = view(&ms, &mut folded_ui(&[1], false), 120, 30);
+        let t = text(&buf);
+        let line = t.lines().find(|l| l.contains("▸ pixel")).expect("folded line");
+        assert!(line.contains("at home") && line.contains("starting"), "{line}");
+        assert!(!line.contains("not running"), "{line}");
+    }
+
+    #[test]
+    fn open_on_demand_machine_at_home_does_not_claim_it_stops_when_folded() {
+        let mut pixel = on_demand("pixel");
+        pixel.kept = true;
+        let t = offline_text(&pixel);
+        assert!(t.contains("at home"), "{t}");
+        assert!(!t.contains("only while this panel is open"), "{t}");
     }
 }

@@ -20,6 +20,9 @@ pub struct MachineCfg {
     /// Some(command): this machine has no collector service. The viewer runs this command on it (over ssh)
     /// while its panel is open and reads the samples from the command's output. The Pixel.
     pub on_demand: Option<String>,
+    /// Some(local shell command, exit 0 = that machine is at home): while it says so, an on-demand
+    /// machine's collector is kept running also with its panel folded.
+    pub home_check: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,6 +88,8 @@ pub struct Machine {
     pub hist: History,
     /// Collector time (`t`, ms) of the newest sample in `hist` (dedups a backlog after a reconnect).
     pub last_t: u64,
+    /// Its on-demand collector is kept running although the panel may be folded (the machine is at home).
+    pub kept: bool,
 }
 
 pub fn pct(used: u64, total: u64) -> f32 {
@@ -93,7 +98,7 @@ pub fn pct(used: u64, total: u64) -> f32 {
 
 impl Machine {
     pub fn new(cfg: MachineCfg) -> Self {
-        Self { cfg, snap: None, last_seen: None, last_seen_wall: None, err: None, hist: History::default(), last_t: 0 }
+        Self { cfg, snap: None, last_seen: None, last_seen_wall: None, err: None, hist: History::default(), last_t: 0, kept: false }
     }
 
     /// Back to "never seen": an on-demand machine whose panel was folded. Its history starts again on opening.
@@ -214,7 +219,7 @@ mod tests {
     #[test]
     fn reset_forgets_the_machine() {
         let snap: Snapshot = serde_json::from_str(include_str!("testdata/snap.json")).expect("fixture parses");
-        let mut m = Machine::new(MachineCfg { name: "pixel".into(), addr: "x:1".into(), color: Color::Rgb(1, 2, 3), sat: 1.0, ssh: None, on_demand: Some("cmd".into()) });
+        let mut m = Machine::new(MachineCfg { name: "pixel".into(), addr: "x:1".into(), color: Color::Rgb(1, 2, 3), sat: 1.0, ssh: None, home_check: None, on_demand: Some("cmd".into()) });
         m.ingest(snap);
         m.err = Some("gone".into());
         assert!(m.online() && m.hist.total() == 1);

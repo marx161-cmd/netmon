@@ -518,7 +518,7 @@ mod tests {
     fn machine(procs: Vec<Proc>) -> Machine {
         let mut s: Snapshot = serde_json::from_str(include_str!("testdata/snap.json")).expect("fixture");
         s.procs = procs;
-        let mut m = Machine::new(MachineCfg { name: "box".into(), addr: "test:1".into(), color: Color::Rgb(1, 2, 3), sat: 0.8, ssh: None, on_demand: None });
+        let mut m = Machine::new(MachineCfg { name: "box".into(), addr: "test:1".into(), color: Color::Rgb(1, 2, 3), sat: 0.8, ssh: None, home_check: None, on_demand: None });
         m.ingest(s);
         m
     }

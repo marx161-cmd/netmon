@@ -333,3 +333,24 @@ service and no open port:
 - Checked 2026-12-27: pictures rendered from comrade's real samples and looked at; headless tmux run in text
   mode (CPU popup, zoom keys); `deploy.sh` run, both collectors restarted. Not checked: the owner's eyes in
   Ghostty / Termux.
+
+### Pixel collector stays on at home (built 2026-12-27)
+
+- Owner: at home it is cheap to keep the Pixel's collector running; away it stays on demand.
+- Cost measured on the phone 2026-12-27: ~3.4 % of one core, 5 MB (root, ~675 processes read every second).
+- `MachineCfg.home_check` = a local shell command, exit 0 = at home. For the Pixel: `"$HOME/bin/pixel-where" -q`
+  (the homelab's check: Tailscale reaches the phone directly over the home LAN). `client::Presence` runs it
+  at start and every 60 s (`HOME_CHECK_EVERY`); a check that fails or is missing counts as away.
+- `feed_wanted(folded, home)` = open OR at home. At home the folded line shows live numbers and the history
+  keeps filling, so opening the panel shows what was collected. Leaving home while folded stops the collector
+  and forgets the history, within about a minute; coming home starts it again.
+- Still only while a viewer runs: no service and no port on the phone.
+- Texts: folded at home without data yet "at home · starting the collector there · it stays on while the
+  machine is at home"; folded away "not running · open it to start its collector" as before.
+- Checked live 2026-12-27 (phone at home, headless tmux): folded line filled with numbers ~6 s after start,
+  open / fold kept the collector, `q` ended it. The away branch is covered by unit tests with a stand-in
+  check only; not seen live.
+- Found while measuring: a collector started on the phone with its output to /dev/null is not ended by
+  stopping its starter (root process, no pipe to break). The viewer's feed is not affected: it ends when the
+  ssh pipe closes.
+

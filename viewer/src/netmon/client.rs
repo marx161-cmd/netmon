@@ -166,6 +166,46 @@ impl Drop for Demand {
     }
 }
 
+/// Is an on-demand machine at home? Runs a local command now and then; exit 0 = at home. A command that
+/// fails to run counts as away.
+pub struct Presence {
+    home: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: std::thread::Thread,
+}
+
+impl Presence {
+    pub fn spawn(argv: Vec<String>, every: Duration) -> Self {
+        let home = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (home.clone(), stop.clone());
+        let handle = std::thread::Builder::new()
+            .name("presence".into())
+            .spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    let ok = argv.split_first().is_some_and(|(prog, rest)| {
+                        Command::new(prog).args(rest).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|st| st.success())
+                    });
+                    h.store(ok, Ordering::SeqCst);
+                    std::thread::park_timeout(every);
+                }
+            })
+            .expect("spawn presence thread");
+        Self { home, stop, thread: handle.thread().clone() }
+    }
+
+    pub fn home(&self) -> bool {
+        self.home.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.unpark();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
@@ -263,5 +303,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!alive(pid));
+    }
+
+    #[test]
+    fn presence_reads_home_from_the_exit_code() {
+        let sh = |c: &str| vec!["sh".to_string(), "-c".to_string(), c.to_string()];
+        let wait = |p: &Presence, want: bool| {
+            let t0 = Instant::now();
+            while p.home() != want && t0.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            p.home()
+        };
+        let home = Presence::spawn(sh("exit 0"), Duration::from_secs(60));
+        assert!(wait(&home, true), "exit 0 = at home, checked right at the start");
+        let away = Presence::spawn(sh("exit 1"), Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!away.home(), "exit 1 = away");
+        let broken = Presence::spawn(vec!["/nonexistent/netmon-home-check".into()], Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!broken.home(), "a check that cannot run counts as away");
+    }
+
+    #[test]
+    fn presence_follows_a_change() {
+        let dir = std::env::temp_dir().join(format!("netmon-presence-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let p = Presence::spawn(vec!["test".into(), "-e".into(), dir.to_string_lossy().into_owned()], Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!p.home());
+        std::fs::write(&dir, b"").expect("write");
+        let t0 = Instant::now();
+        while !p.home() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(p.home(), "came home");
+        std::fs::remove_file(&dir).expect("remove");
+        let t0 = Instant::now();
+        while p.home() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!p.home(), "left again");
     }
 }

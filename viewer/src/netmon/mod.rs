@@ -53,7 +53,7 @@ fn default_machines() -> Vec<MachineCfg> {
     let port = netmon_proto::DEFAULT_PORT;
     let mk = |name: &str, addr: String, sat: f32, on_demand: Option<&str>| {
         let (r, g, b) = gfx::raster::heat(0.0, sat);
-        MachineCfg { name: name.into(), addr, color: Color::Rgb(r, g, b), sat, ssh: None, on_demand: on_demand.map(String::from) }
+        MachineCfg { name: name.into(), addr, color: Color::Rgb(r, g, b), sat, ssh: None, home_check: None, on_demand: on_demand.map(String::from) }
     };
     vec![
         mk("comrade", format!("100.108.8.60:{port}"), 0.8, None),
@@ -61,8 +61,21 @@ fn default_machines() -> Vec<MachineCfg> {
         // No collector service and no port on the phone: the collector runs there only while the panel is
         // open, started over ssh (the address is its sshd). As root, like the phone's own btop: without root
         // /proc shows only Termux's own processes.
-        mk("pixel", "100.69.13.12:8022".into(), 1.0, Some(PIXEL_COLLECTOR)),
+        MachineCfg { home_check: Some(PIXEL_HOME_CHECK.into()), ..mk("pixel", "100.69.13.12:8022".into(), 1.0, Some(PIXEL_COLLECTOR)) },
     ]
+}
+
+/// Exit 0 while the Pixel is on the home network (the homelab's own check: how Tailscale reaches the phone).
+/// While it says so the Pixel's collector is kept running also with the panel folded; where the script is
+/// missing the check fails and the collector runs only while the panel is open.
+const PIXEL_HOME_CHECK: &str = "\"$HOME/bin/pixel-where\" -q";
+
+/// How often the home check runs.
+const HOME_CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// An on-demand machine's collector runs while its panel is open, and also folded while the machine is at home.
+fn feed_wanted(folded: bool, home: bool) -> bool {
+    !folded || home
 }
 
 /// What the viewer runs on the Pixel while its panel is open (binary put there by deploy/deploy-pixel.sh).
@@ -91,7 +104,7 @@ fn parse_args() -> anyhow::Result<Args> {
                 let addr = it.next().ok_or_else(|| anyhow::anyhow!("--machine {spec}: missing HOST:PORT"))?.to_string();
                 let color = it.next().and_then(parse_color).unwrap_or(Color::Rgb(0xc8, 0xc8, 0xc8));
                 let ssh = it.next().filter(|s| !s.is_empty()).map(String::from);
-                out.push(MachineCfg { name, addr, color, sat: 0.8, ssh, on_demand: None });
+                out.push(MachineCfg { name, addr, color, sat: 0.8, ssh, home_check: None, on_demand: None });
             }
             "--graphics" => {
                 let v = args.next().unwrap_or_default();
@@ -230,6 +243,15 @@ pub fn main() -> anyhow::Result<()> {
         });
     }
     drop(tx);
+    // is an on-demand machine at home? (only asked for machines that have a feed and a check)
+    let presence: Vec<Option<client::Presence>> = cfgs
+        .iter()
+        .zip(&feeds)
+        .map(|(c, f)| match (&c.home_check, f) {
+            (Some(cmd), Some(_)) => Some(client::Presence::spawn(vec!["sh".into(), "-c".into(), cmd.clone()], HOME_CHECK_EVERY)),
+            _ => None,
+        })
+        .collect();
     let mut ms: Vec<Machine> = cfgs.into_iter().map(Machine::new).collect();
     for (i, e) in no_feed {
         ms[i].err = Some(e);
@@ -297,12 +319,17 @@ pub fn main() -> anyhow::Result<()> {
     let mut last_draw = Instant::now() - Duration::from_secs(5);
     let res: anyhow::Result<()> = (|| {
         loop {
-            // an on-demand machine's collector runs exactly while its panel is open
+            // an on-demand machine's collector runs while its panel is open, or while the machine is at home
             for (i, feed) in feeds.iter().enumerate() {
                 let Some(feed) = feed else { continue };
-                match (ui.is_folded(i), feed.is_open()) {
-                    (false, false) => feed.open(),
-                    (true, true) => {
+                let home = presence[i].as_ref().is_some_and(|p| p.home());
+                if ms[i].kept != home {
+                    ms[i].kept = home;
+                    dirty = true;
+                }
+                match (feed_wanted(ui.is_folded(i), home), feed.is_open()) {
+                    (true, false) => feed.open(),
+                    (false, true) => {
                         feed.close();
                         ms[i].reset();
                         dirty = true;
@@ -474,5 +501,20 @@ mod tests {
         assert!(p.on_demand.as_deref().is_some_and(|c| c.contains("sudo") && c.contains("--stdout")), "as root, like the phone's btop");
         assert!(ms[0].on_demand.is_none() && ms[1].on_demand.is_none());
         assert!(state::starts_folded(&p.name, &[]), "nothing runs on the phone until it is opened");
+    }
+
+    #[test]
+    fn an_on_demand_collector_runs_while_open_or_at_home() {
+        assert!(feed_wanted(false, false), "open, away");
+        assert!(feed_wanted(false, true), "open, at home");
+        assert!(feed_wanted(true, true), "folded, at home: kept running");
+        assert!(!feed_wanted(true, false), "folded, away: nothing runs on the phone");
+    }
+
+    #[test]
+    fn the_pixel_has_a_home_check_and_the_others_none() {
+        let ms = default_machines();
+        assert!(ms[2].home_check.as_deref().is_some_and(|c| c.contains("pixel-where")), "{:?}", ms[2].home_check);
+        assert!(ms[0].home_check.is_none() && ms[1].home_check.is_none());
     }
 }
